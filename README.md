@@ -1,6 +1,6 @@
 # rpDSPx86
 
-Header-only, real-time C++17 audio DSP for Windows x64 and AMD Ryzen, based on
+Header-only, real-time C++17 audio DSP for Windows x64, based on
 [rpDSP](https://github.com/IC-Alchemy/rpdsp). Processing uses native floating
 point and has no third-party dependencies or audio-thread allocations. The
 `rpdsp` namespace and header paths are shared with upstream.
