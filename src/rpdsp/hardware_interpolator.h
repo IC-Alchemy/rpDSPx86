@@ -214,7 +214,7 @@ class HardwareWavefolder {
  private:
   interp_hw_t* hw_ = nullptr;
   HardwareInterpolatorPool::Resource resource_ = HardwareInterpolatorPool::Resource::Core0Interp0;
-  interp_config lane0Cfg_;
+  [[maybe_unused]] interp_config lane0Cfg_;
   std::uint8_t foldOrder_ = 0;
   std::uint8_t numStages_ = 1;
   std::int32_t preGainQ16_ = 65536;

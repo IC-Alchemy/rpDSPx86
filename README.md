@@ -1,18 +1,84 @@
-# rpdsp
+# rpDSPx86
 
-Header-only, real-time C++17 audio DSP for Pico-DSP-Garden. Zero dependencies, no allocations in the audio path, and portable between desktop (x86/x64) and RP2040/RP2350. Every module is a standalone `.h`.
+Header-only, real-time C++17 audio DSP for Windows x64 and AMD Ryzen, based on
+[rpDSP](https://github.com/IC-Alchemy/rpdsp). Processing uses native floating
+point and has no third-party dependencies or audio-thread allocations. The
+`rpdsp` namespace and header paths are shared with upstream.
 
-## Install
+## Windows build
 
-* **Arduino IDE:** Copy or symlink `rpdsp/` into your sketchbook's `libraries/` folder.
-* **arduino-cli:** Pass `--library libraries/rpdsp` at compile time.
+Open a Visual Studio Developer PowerShell configured for x64 with Clang and
+Ninja on `PATH`. These commands target the Ryzen 9 6900HX (Zen 3).
 
-**Don't `#include <rpdsp.h>`**—it's just an Arduino discovery shim. Include the headers you need directly:
+```powershell
+cmake -S . -B build-ryzen -G Ninja -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release -DRPDSP_CPU=znver3 -DRPDSP_BUILD_BENCHMARKS=ON
+cmake --build build-ryzen
+ctest --test-dir build-ryzen --output-on-failure
+.\build-ryzen\dark_reverb_benchmark.exe
+```
+
+`RPDSP_CPU` defaults to `portable`. Use `avx2` for an AVX2 build with MSVC.
+With Clang or GCC, `znver1` through `znver5` select the corresponding Zen
+generation, subject to compiler support. Tuned binaries require a CPU that
+supports the selected instruction set. The profiles leave the compiler's
+floating-point model unchanged.
+
+Add the checkout with CMake's `add_subdirectory()` and link
+`rpdsp::rpdsp` to inherit the include path, C++17 requirement, and selected
+CPU flags. For direct header use, add `src/` to your include path. Define
+`NOMINMAX` before including `windows.h` in the same translation unit.
+
+## Amblemic
+
+Point the existing `ALEMBIC_RPDSP_DIR` cache entry at the rpDSPx86 checkout
+and build Amblemic as usual.
+
+```powershell
+cmake -S C:/path/to/Amblemic -B build-amblemic -G "Visual Studio 17 2022" -A x64 "-DALEMBIC_RPDSP_DIR=C:/path/to/rpDSPx86"
+cmake --build build-amblemic --config Release
+ctest --test-dir build-amblemic -C Release --output-on-failure
+```
+
+This uses Amblemic's existing compile flags. Apply the CPU profile in
+Amblemic's own build settings to tune its executable. Its existing
+`DarkReverb<65536, DarkReverbStorage::Float>`, `Delay<Capacity>`, and
+`TapeDelay<Capacity>` calls work through the include-path override. The app's
+free-time delay limit is 2 seconds. Showing longer times in Amblemic requires
+changing its parameter ranges and delay capacities.
+
+## Float reverb and long delays
+
+`DarkReverb<>` defaults to IEEE binary32 tank storage on x64. The half-rate
+tank and its filters still shape the wet signal. Explicit
+`DarkReverbStorage::Half` selects the original binary16 storage.
+
+Delay buffers store IEEE binary32 samples with a 24-bit significand and a
+floating exponent. Use `LongDelay`, `LongTapeDelay`, `LongBbdDelay`, or
+`LongDelayLine` to choose the heap buffer size at runtime. Construct and
+prepare these on the control thread. Delay storage takes 4 bytes per sample
+per channel and supports up to 16,777,216 samples per buffer. The 30-second
+delay below takes about 11 MiB per channel at 96 kHz.
 
 ```cpp
-#include <rpdsp/oscillator.h>
-#include <rpdsp/filter.h>
+#include <rpdsp/effects.h>
+
+rpdsp::LongDelay makeDelay() {
+  constexpr float sampleRate = 96000.0f;
+  constexpr auto capacity = rpdsp::delayCapacityForSeconds(30.0, sampleRate);
+  rpdsp::LongDelay delay(capacity);
+  delay.prepare(sampleRate);
+  delay.setDelayMilliseconds(30000.0);
+  return delay;
+}
 ```
+
+`delayCapacityForSeconds()` includes two guard samples. Check for a zero
+return value when sizing from user input. Runtime-sized clean and tape
+delays accept double-precision positions so long fractional taps stay
+accurate. For BBD, the buffer capacity is the stage count and the delay
+is approximately `stages / (clock * sampleRate)` seconds. The low-level
+`delay_bbd_precise()` takes a `BbdDelayState` for accurate clock steps over
+long buffers.
 
 ## Quick start
 
@@ -46,7 +112,8 @@ Most modules follow the same lifecycle: construct, `prepare(sampleRate)` once, t
 * **RP2350/RP2040 Hardware:** `hardware_interpolator.h` (integer-sample SIO wrappers).
 * **Sequencing, UI & Utils:** `gate_pattern.h`, `rhythm_sequencer.h`, `parameter_track.h`, `scale_table.h`, `control_surface.h`, `knob_bank.h`, `pickup_knob.h`, `joystick_recorder.h`, `parameter_smoother.h`, `analysis.h`, `algorithm.h`, `realtime.h`, `config.h`.
 
-Full API details, benchmarks, and hardware interpolator notes live in `Docs/`.
+Host checks and benchmark details live in [tests/README.md](tests/README.md).
+The original hardware integration notes are in [docs/](docs/).
 
 ## Conventions & gotchas
 

@@ -1,7 +1,6 @@
 #pragma once
 
-// DarkReverb: long, dark stereo reverb sized for Cortex-M33 microcontrollers
-// (RP2350 and other single-precision FPv5 parts).
+// DarkReverb is a long, dark stereo reverb with a half-rate tank.
 //
 // Signal flow (L+R summed to mono in, stereo out):
 //
@@ -18,45 +17,28 @@
 // small buffer can ring for minutes. Slowly modulated allpasses in every
 // stage keep the modes moving so a long tail does not ring metallically.
 //
-// What keeps it cheap on an M33:
-// - The tank runs at half the host rate. A dark tail has nothing to lose
-//   above ~10 kHz at 48 kHz, and every delay covers twice the time per byte.
-//   The elliptic half-band filters use three allpass multiplies per tank
-//   sample and pass 0-9.6 kHz (at 48 kHz) with >53 dB image/alias rejection.
-// - All sixteen delay lines share one power-of-two ring buffer with a single
-//   pointer that moves once per tank sample. Every tap is (pointer +
-//   compile-time constant) & mask: no per-line indices and no wrap branches.
-// - Default storage is IEEE half precision, half the RAM of float. Cortex-M
-//   FPUs (FPv4/FPv5) convert with one VCVTB instruction each way, so a
-//   load is LDRH+VMOV+VCVTB. Fixed-point Q15 would cost the same but loses
-//   about half an LSB per write whether it truncates or rounds, which
-//   shortens quiet tails or leaves limit cycles. Half's error is relative
-//   (11 significant bits, round to nearest even), so the decay rate does not
-//   depend on level, and subnormals carry the tail down to about -140 dBFS.
-//   DarkReverbStorage::Float gives 24-bit precision at twice the RAM.
-// - Setters compute all coefficients; the audio path has no libm call and
-//   no divide.
-// - Two magic-circle quadrature LFOs cost two multiply-adds each per tank
-//   sample, with no sin().
-// - The block API runs decimation, tank and interpolation as three passes
-//   over chunks of 16 tank samples, which keeps more state in FPU registers.
+// The tank runs at half the host rate in both storage modes. The elliptic
+// half-band filters shape the wet signal. At 48 kHz, their passband is
+// 0-9.6 kHz with >53 dB image/alias rejection. The tank rate sets the delay
+// times and modulation reach relative to the number of samples in the buffer.
 //
-// Original baseline cost (arm-none-eabi-gcc 13.2, -mcpu=cortex-m33 -O2,
-// static count of the block loops): 269 instructions per stereo output sample with Half storage,
-// 232 with Float. Estimated 270-375 cycles, i.e. 9-12% of one 150 MHz
-// RP2350 core at 48 kHz. Not yet measured on hardware.
+// All sixteen delay lines share one power-of-two circular buffer. Every tap
+// uses one shared pointer, a line offset and a mask. The audio path uses no
+// libm calls or division because setters compute filter coefficients. Two
+// quadrature LFOs use two multiply-adds each per tank sample.
 //
-// RAM: 2 bytes (Half) or 4 bytes (Float) per Capacity sample, plus 248
-// bytes of state. Capacity counts tank samples, and the tank runs at
-// sampleRate / 2:
-//   DarkReverb<8192>  = 16 KB, ring 0.31 s at 48 kHz (smaller, grainier)
-//   DarkReverb<16384> = 32 KB, ring 0.64 s at 48 kHz (default)
-//   DarkReverb<32768> = 64 KB, ring 1.28 s at 48 kHz (densest modes)
-// Delay lengths scale with Capacity, not with the sample rate. At 96 kHz,
-// use twice the Capacity for the same ring time.
+// x86-64 defaults to native binary32 storage (Float), which avoids conversion
+// on every delay read/write and keeps 24 bits of precision in the tail. Half
+// remains selectable and uses IEEE binary16. It is the default on other
+// targets, including Cortex-M where supported FPUs accelerate conversion.
 //
-// Construct statically (the buffer is a member), prepare(sampleRate) once,
-// then call process(left, right) per sample or the block overload.
+// Capacity counts tank samples. The default buffer holds 16384 samples
+// (64 KiB for Float, 32 KiB for Half). At a 48 kHz host rate, the buffer
+// spans about 0.68 s and the four loop stages total about 0.64 s.
+// At 96 kHz, double Capacity to retain the same delay times.
+//
+// The delay buffer is a member. Call prepare(sampleRate) before rendering
+// with either process() overload.
 
 #include "algorithm.h"
 #include "config.h"
@@ -69,7 +51,10 @@
 #include <cstring>
 #include <type_traits>
 
-#if defined(__GNUC__)
+// Keep the tank stages in the sample/block loops on MSVC and clang-cl.
+#if defined(_MSC_VER)
+#define RPDSP_DARK_REVERB_INLINE __forceinline
+#elif defined(__GNUC__)
 #define RPDSP_DARK_REVERB_INLINE inline __attribute__((always_inline))
 #else
 #define RPDSP_DARK_REVERB_INLINE inline
@@ -89,11 +74,17 @@
 namespace rpdsp {
 
 enum class DarkReverbStorage {
-  Half,   // IEEE binary16, 2 bytes per sample (default)
+  Half,   // IEEE binary16, 2 bytes per sample
   Float,  // binary32, 4 bytes per sample
 };
 
 namespace dark_reverb_detail {
+
+#if defined(__x86_64__) || defined(_M_X64)
+inline constexpr DarkReverbStorage kDefaultStorage = DarkReverbStorage::Float;
+#else
+inline constexpr DarkReverbStorage kDefaultStorage = DarkReverbStorage::Half;
+#endif
 
 // Portable binary32 -> binary16, round to nearest even. Bit-exact with
 // hardware IEEE conversion for every non-NaN input (checked against x86
@@ -236,7 +227,7 @@ inline constexpr float kHalfband2 = 0.79067550f;
 
 }  // namespace dark_reverb_detail
 
-template <std::size_t Capacity = 16384, DarkReverbStorage Storage = DarkReverbStorage::Half>
+template <std::size_t Capacity = 16384, DarkReverbStorage Storage = dark_reverb_detail::kDefaultStorage>
 class DarkReverb {
   static_assert((Capacity & (Capacity - 1)) == 0, "DarkReverb capacity must be a power of two.");
   static_assert(Capacity >= 4096 && Capacity <= (std::size_t{1} << 20),
@@ -557,9 +548,9 @@ class DarkReverb {
     // delay it realises stays within 0.01 samples of d.
     const float a = t * (-0.5f + t * (0.25f - 0.125f * t));
     const std::uint32_t index = pointer + kLayout.base[L] + whole;
-    const float near = load(buffer_[index & kMask]);
-    const float far = load(buffer_[(index + 1u) & kMask]);
-    const float delayed = a * (near - interp) + far;
+    const float nearTap = load(buffer_[index & kMask]);
+    const float farTap = load(buffer_[(index + 1u) & kMask]);
+    const float delayed = a * (nearTap - interp) + farTap;
     interp = zapDenormal(delayed);
     const float v = x + g * delayed;
     put<L>(pointer, v);

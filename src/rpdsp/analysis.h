@@ -121,18 +121,29 @@ class YinPitchDetector {
   [[nodiscard]] float confidence() const { return confidence_; }
 
  private:
-  [[nodiscard]] float sampleAt(size_t chronologicalIndex) const {
-    return history_[(writeIndex_ + chronologicalIndex) % WindowSize];
-  }
-
   void analyze() {
     difference_[0] = 0.0f;
     // Difference is small when the signal lines up with itself at lag tau.
     for (size_t tau = 1; tau <= maxTau_; ++tau) {
       float sum = 0.0f;
-      for (size_t i = 0; i + tau < WindowSize; ++i) {
-        const float delta = sampleAt(i) - sampleAt(i + tau);
-        sum += delta * delta;
+      size_t earlier = writeIndex_;
+      size_t later = (writeIndex_ + tau) % WindowSize;
+      size_t remaining = WindowSize - tau;
+      // Split at the two ring wraps. Within a span, both reads are contiguous
+      // and the accumulation keeps its original chronological order.
+      while (remaining > 0) {
+        const size_t count = std::min(remaining, WindowSize - std::max(earlier, later));
+        const float* x = history_.data() + earlier;
+        const float* y = history_.data() + later;
+        for (size_t i = 0; i < count; ++i) {
+          const float delta = x[i] - y[i];
+          sum += delta * delta;
+        }
+        earlier += count;
+        later += count;
+        if (earlier == WindowSize) earlier = 0;
+        if (later == WindowSize) later = 0;
+        remaining -= count;
       }
       difference_[tau] = sum;
     }

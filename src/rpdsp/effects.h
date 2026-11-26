@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
 
 namespace rpdsp {
 
@@ -41,21 +42,34 @@ class Waveshaper {
 
 template <size_t Capacity>
 class Delay {
+  using Position = std::conditional_t<Capacity == 0, double, float>;
+
  public:
+  Delay() = default;
+
+  template <size_t C = Capacity, std::enable_if_t<C == 0, int> = 0>
+  explicit Delay(size_t capacity) : delay_(capacity) {}
+
+  size_t capacity() const { return delay_.capacity(); }
+
   void prepare(float sampleRate) {
     sampleRate_ = sampleRate > 1.0f ? sampleRate : kDefaultSampleRate;
     reset();
   }
 
   void reset() { delay_.reset(); }
-  void setDelaySamples(float samples) { delaySamples_ = clamp(samples, 0.0f, static_cast<float>(Capacity - 2)); }
-  void setDelayMilliseconds(float milliseconds) { setDelaySamples(milliseconds * 0.001f * sampleRate_); }
+  void setDelaySamples(Position samples) {
+    delaySamples_ = std::max(Position{0}, std::min(samples, static_cast<Position>(capacity() - 2)));
+  }
+  void setDelayMilliseconds(Position milliseconds) {
+    setDelaySamples(milliseconds * static_cast<Position>(0.001) * sampleRate_);
+  }
   void setFeedback(float feedback) { feedback_ = clamp(feedback, -0.99f, 0.99f); }
   void setMix(float mix) { mix_ = clamp01(mix); }
 
   float process(float input) {
     // The just-pushed sample becomes visible one sample later, so compensate by one.
-    const float readDelay = delaySamples_ > 0.0f ? delaySamples_ - 1.0f : 0.0f;
+    const Position readDelay = delaySamples_ > 0.0f ? delaySamples_ - 1.0f : 0.0f;
     const float delayed = delay_.readCubic(readDelay);
     delay_.push(input + (delayed * feedback_));
     return lerp(input, delayed, mix_);
@@ -63,11 +77,14 @@ class Delay {
 
  private:
   float sampleRate_ = kDefaultSampleRate;
-  float delaySamples_ = 1.0f;
+  Position delaySamples_ = 1.0f;
   float feedback_ = 0.0f;
   float mix_ = 0.5f;
   DelayLine<Capacity> delay_;
 };
+
+// Construct with a sample capacity on the control thread before processing.
+using LongDelay = Delay<0>;
 
 template <size_t Capacity>
 class Chorus {

@@ -1,12 +1,33 @@
 # Host checks
 
-Four standalone C++17 programs cover the library additions used by Pico2Seq's
-master bus: `dark_reverb_test.cpp` (below), `compressor_stereo_test.cpp`,
-`hot_function_hook_test.cpp` and `delay_line_test.cpp`.
+Use the Windows CMake commands in the [project README](../README.md) to build
+and run the checks. `pitch_detector_test` covers YIN analysis at every ring
+offset in both a power-of-two window and an odd-sized window. On Windows it
+also checks that the umbrella header compiles after `windows.h`.
+
+`hot_function_hook_test` checks the original firmware hook on hosts using
+the Itanium C++ ABI. Windows builds using the MSVC ABI omit that alignment probe.
+
+## Ryzen 9 reverb measurements
+
+The table reports median nanoseconds per stereo frame on a Ryzen 9 6900HX
+running Windows 11. Each case rendered 4,096,000 frames per run at 48 kHz
+in 256-frame blocks using a 16,384-sample tank. Seven interleaved runs used
+one logical processor. The upstream baseline was `9d65268`.
+
+| Compiler | Upstream default Half | Upstream explicit Float | rpDSPx86 default Float |
+| --- | ---: | ---: | ---: |
+| Clang 20, `-O3 -march=znver3 -ffp-contract=off` | 56.15 | 29.81 | 23.02 |
+| MSVC, `/O2 /arch:AVX2` | 65.81 | 28.93 | 27.37 |
+
+With the same Clang flags, the before-and-after reverb test traces matched
+byte for byte across 11,170,080 channel samples in the explicitly selected
+storage modes.
 
 ## Delay line and cubic interpolation
 
-`delay_line_test.cpp` checks `DelayLine::readCubic()` and the shared
+`delay_line_test.cpp` exercises long, full-precision buffers and checks
+`DelayLine::readCubic()` and the shared
 `rpdsp::cubicLagrangeInterpolate()` helper in `src/rpdsp/interpolation.h` with
 the standard library only. Run from the repository root:
 

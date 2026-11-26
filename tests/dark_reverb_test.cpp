@@ -2,6 +2,13 @@
 // src/, which includes a checked-out src/rpdsp/tests, so the file is empty there.
 #ifndef ARDUINO
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <rpdsp/dark_reverb.h>
 
 #include <algorithm>
@@ -159,6 +166,9 @@ int main(int argc, char** argv) {
     check(trace != nullptr, "open trace");
   }
   using rpdsp::DarkReverbStorage;
+#if defined(__x86_64__) || defined(_M_X64)
+  check(rpdsp::DarkReverb<>::kBufferBytes == 16384 * sizeof(float), "x86-64 defaults to Float storage");
+#endif
   for (float rate : {8000.0f, 44100.0f, 48000.0f, 96000.0f}) {
     exercise<4096, DarkReverbStorage::Half>(rate);
     exercise<16384, DarkReverbStorage::Half>(rate);
@@ -170,7 +180,7 @@ int main(int argc, char** argv) {
   tail<DarkReverbStorage::Half>();
   tail<DarkReverbStorage::Float>();
   std::printf("PASS dark reverb; deterministic output hash %016llx\n", static_cast<unsigned long long>(hash));
-  std::printf("object bytes: Half=%zu Float=%zu\n", sizeof(rpdsp::DarkReverb<>),
+  std::printf("object bytes: Half=%zu Float=%zu\n", sizeof(rpdsp::DarkReverb<16384, DarkReverbStorage::Half>),
               sizeof(rpdsp::DarkReverb<16384, DarkReverbStorage::Float>));
   if (trace) check(std::fclose(trace) == 0, "close trace");
 }

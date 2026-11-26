@@ -475,28 +475,51 @@ inline float gtr_feedback(float x, float w, float bloom, float* state) {
 // BBD-Style Delay
 
 
+namespace detail {
+
+template <typename Position>
+inline float delayBbd(float x, float* buf, int n, float clock, float fb,
+                      Position& writePosition, float& inputLowpass, float& wet) {
+    clock = clamp(clock, 0.05f, 1.0f);
+    inputLowpass += fminf(clock, 1.0f) * 0.8f * (x + fb * wet - inputLowpass);
+    Position wp = writePosition + clock;
+    wp -= static_cast<Position>(n) * static_cast<Position>(wp >= static_cast<Position>(n));
+    int i0 = (int)wp;
+    buf[i0] = inputLowpass;
+    int r0 = i0 + 1; r0 -= n * (r0 >= n);              // oldest sample
+    int r1 = r0 + 1; r1 -= n * (r1 >= n);
+    float fr = static_cast<float>(wp - static_cast<Position>(i0));
+    float out = buf[r0] + fr * (buf[r1] - buf[r0]);
+    writePosition = wp;
+    inputLowpass = zapDenormal(inputLowpass);
+    wet = zapDenormal(out);
+    return out;
+}
+
+}  // namespace detail
+
+struct BbdDelayState {
+    double writePosition = 0.0;
+    float inputLowpass = 0.0f;
+    float wet = 0.0f;
+};
+
 // BBD-style delay: buffer written at a virtual clock rate, so time
 // changes glide in pitch like a real bucket brigade; input one-pole
 // darkens with slower clocks like cascaded stage loss.
 // clock clamped 0.05..1.0 (delay approximately n/clock samples); |fb| < 1.
 // n must be 2..2^24; invalid n returns silence without accessing buf/state.
-// Zero-init buf[n] + state[3]: write position, input LP, previous wet output.
+// Zero-initialize buf[n] and the state. BbdDelayState keeps fractional clock
+// steps for large buffers. The legacy float array stores position, input LP,
+// and previous wet output, and its float position may round small steps away.
+inline float delay_bbd_precise(float x, float* buf, int n, float clock, float fb, BbdDelayState& state) {
+    if (n < 2 || n > 16777216) return 0.0f;
+    return detail::delayBbd(x, buf, n, clock, fb, state.writePosition, state.inputLowpass, state.wet);
+}
+
 inline float delay_bbd(float x, float* buf, int n, float clock, float fb, float* state) {
     if (n < 2 || n > 16777216) return 0.0f;
-    clock = clamp(clock, 0.05f, 1.0f);
-    state[1] += fminf(clock, 1.0f) * 0.8f * (x + fb * state[2] - state[1]);
-    float wp = state[0] + clock;
-    wp -= (float)n * (float)(wp >= (float)n);
-    int i0 = (int)wp;
-    buf[i0] = state[1];
-    int r0 = i0 + 1; r0 -= n * (r0 >= n);              // oldest sample
-    int r1 = r0 + 1; r1 -= n * (r1 >= n);
-    float fr = wp - (float)i0;
-    float out = buf[r0] + fr * (buf[r1] - buf[r0]);
-    state[0] = wp; state[2] = out;
-    state[1] = zapDenormal(state[1]);
-    state[2] = zapDenormal(state[2]);
-    return out;
+    return detail::delayBbd(x, buf, n, clock, fb, state[0], state[1], state[2]);
 }
 
 
@@ -521,28 +544,39 @@ inline TapeDelayCoefficients make_delay_tape_coefficients(float sampleRate) {
 // fb typically +/-0.95; larger values saturate the regeneration path.
 // n must be 4..2^24; invalid n returns silence without accessing buf/state.
 // Zero-init buf[n] + state[4]: wow/flutter phases, write index, oxide LP.
-inline float delay_tape(float x, float* buf, int n, float dly, float wow, float fb,
-                        const TapeDelayCoefficients& coeff, float* state) {
+namespace detail {
+
+inline float delayTape(float x, float* buf, int n, double dly, float wow, float fb,
+                       const TapeDelayCoefficients& coeff, float* state) {
     if (n < 4 || n > 16777216) return 0.0f;
-    dly = clamp(dly, 1.0f, (float)(n - 2));
-    wow = clamp(wow, 0.0f, fminf(dly - 1.0f, (float)(n - 2) - dly));
+    const double maxDelay = static_cast<double>(n - 2);
+    dly = std::max(1.0, std::min(dly, maxDelay));
+    wow = clamp(wow, 0.0f, static_cast<float>(std::min(dly - 1.0, maxDelay - dly)));
     state[0] = wrap01(state[0] + coeff.wowInc);
     state[1] = wrap01(state[1] + coeff.flutterInc);
     float t0 = 2.0f * state[0]; if (t0 > 1.0f) t0 -= 2.0f;
     float t1 = 2.0f * state[1]; if (t1 > 1.0f) t1 -= 2.0f;
     float mod = wow * (2.8f * t0 * (1.0f - fabsf(t0)) + 1.2f * t1 * (1.0f - fabsf(t1)));
     int wp = (int)state[2];
-    float rp = (float)wp - clamp(dly + mod, 1.0f, (float)(n - 2));
-    rp += (float)n * (float)(rp < 0.0f);
-    if (rp >= (float)n) rp = 0.0f;                  // tiny negative rp can round to n
+    // Double positions keep wow/flutter fractions at multi-second offsets.
+    double rp = wp - std::max(1.0, std::min(dly + mod, maxDelay));
+    if (rp < 0.0) rp += n;
+    if (rp >= n) rp = 0.0;                         // tiny negative rp can round to n
     int r0 = (int)rp, r1 = r0 + 1; r1 -= n * (r1 >= n);
-    float fr = rp - (float)r0;
+    float fr = static_cast<float>(rp - r0);
     float out = buf[r0] + fr * (buf[r1] - buf[r0]);
     state[3] += coeff.oxide * (out - state[3]);
     buf[wp] = x + fastTanh(state[3] * fb);
-    state[2] = (float)((wp + 1) % n);
+    state[2] = static_cast<float>(wp + 1 == n ? 0 : wp + 1);
     state[3] = zapDenormal(state[3]);
     return out;
+}
+
+}  // namespace detail
+
+inline float delay_tape(float x, float* buf, int n, float dly, float wow, float fb,
+                        const TapeDelayCoefficients& coeff, float* state) {
+    return detail::delayTape(x, buf, n, dly, wow, fb, coeff, state);
 }
 
 inline float delay_tape(float x, float* buf, int n, float dly, float wow, float fb, float* state) {

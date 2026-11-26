@@ -2,23 +2,31 @@
 // src/, which includes a checked-out src/rpdsp/tests, so the file is empty there.
 #ifndef ARDUINO
 
-// Host timing is useful for regression checks, not for estimating RP2350 CPU.
+// Time block rendering and modulation-depth updates on the host CPU.
 #include <rpdsp/dark_reverb.h>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <memory>
 
+#if defined(_MSC_VER)
+#define RPDSP_BENCHMARK_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define RPDSP_BENCHMARK_NOINLINE __attribute__((noinline))
+#else
+#define RPDSP_BENCHMARK_NOINLINE
+#endif
+
 using Clock = std::chrono::steady_clock;
 volatile float sink = 0.0f;
 
 template <class Reverb>
-__attribute__((noinline)) void setDepth(Reverb& reverb, float depth) {
+RPDSP_BENCHMARK_NOINLINE void setDepth(Reverb& reverb, float depth) {
   reverb.setModDepth(depth);
 }
 
 template <class Reverb>
-__attribute__((noinline)) void render(Reverb& reverb, const float* left, const float* right,
+RPDSP_BENCHMARK_NOINLINE void render(Reverb& reverb, const float* left, const float* right,
                                      float* outLeft, float* outRight) {
   reverb.process(left, right, outLeft, outRight, 256);
 }
@@ -55,8 +63,10 @@ void benchmark(const char* label) {
 }
 
 int main() {
-  benchmark<rpdsp::DarkReverbStorage::Half>("Half (software conversion on this host)");
+  benchmark<rpdsp::DarkReverbStorage::Half>("Half");
   benchmark<rpdsp::DarkReverbStorage::Float>("Float");
 }
+
+#undef RPDSP_BENCHMARK_NOINLINE
 
 #endif  // !ARDUINO

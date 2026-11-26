@@ -3,7 +3,10 @@
 #ifndef ARDUINO
 
 #include <rpdsp/delay_line.h>
+#include <rpdsp/bbd_delay.h>
+#include <rpdsp/effects.h>
 #include <rpdsp/interpolation.h>
+#include <rpdsp/tape_delay.h>
 
 #include <cmath>
 #include <cstdint>
@@ -11,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <vector>
 
 namespace {
 
@@ -241,6 +246,98 @@ void readerCoverage() {
   check(bits(line.readCubic(0.0f)) == bits(0.0f), "reset clears the ring");
 }
 
+void longDelayCoverage() {
+  constexpr size_t kDelaySamples = 1440000;
+  constexpr float kImpulse = 0x1.000002p-1f;
+  static_assert(rpdsp::delayCapacityForSeconds(30.0, 48000.0) == 1440002);
+  static_assert(rpdsp::delayCapacityForSeconds(30.0, 96000.0) == 2880002);
+  static_assert(rpdsp::delayCapacityForSeconds(30.0, 192000.0) == 5760002);
+  static_assert(rpdsp::delayCapacityForSeconds(0.3125, 8.0) == 5);
+  static_assert(rpdsp::delayCapacityForSeconds(400.0, 48000.0) == 0);
+
+  const auto capacity = rpdsp::delayCapacityForSeconds(30.0, 48000.0);
+  rpdsp::LongDelay delay(capacity);
+  delay.prepare(48000.0f);
+  delay.setDelayMilliseconds(30000.0);
+  delay.setMix(1.0f);
+  check(bits(delay.process(kImpulse)) == 0, "long delay has no immediate output");
+  for (size_t i = 1; i < kDelaySamples; ++i) {
+    check(bits(delay.process(0.0f)) == 0, "long delay has no early output");
+  }
+  check(bits(delay.process(0.0f)) == bits(kImpulse), "30-second delay keeps binary32 precision");
+  delay.reset();
+  check(bits(delay.process(0.0f)) == 0, "long delay reset clears the ring");
+
+  rpdsp::LongDelayLine line(capacity);
+  line.push(kImpulse);
+  for (size_t i = 0; i < kDelaySamples; ++i) line.push(0.0f);
+  check(bits(line.read(kDelaySamples)) == bits(kImpulse), "long delay line keeps binary32 precision");
+  const double fractionalDelay = kDelaySamples - 0.03125;
+  check(line.readLinear(fractionalDelay) < kImpulse && line.readLinear(fractionalDelay) > 0.0f,
+        "long delay retains fractional tap position");
+}
+
+void longTapeCoverage() {
+  constexpr int kDelaySamples = 1440000;
+  constexpr float kImpulse = 0x1.000002p-1f;
+  rpdsp::LongTapeDelay delay(rpdsp::delayCapacityForSeconds(30.0, 48000.0));
+  delay.prepare(48000.0f);
+  delay.setDelayMilliseconds(30000.0f);
+  check(bits(delay.process(kImpulse)) == 0, "long tape delay has no immediate output");
+  for (int i = 1; i < kDelaySamples; ++i) {
+    check(bits(delay.process(0.0f)) == 0, "long tape delay has no early output");
+  }
+  check(bits(delay.process(0.0f)) == bits(kImpulse), "30-second tape delay keeps binary32 precision");
+
+  const int capacity = kDelaySamples + 2;
+  std::vector<float> samples(capacity);
+  samples[kDelaySamples - 1] = 1.0f;
+  float state[4] = {0.0f, 0.0f, kDelaySamples, 0.0f};
+  const float value = rpdsp::delay_tape(0.0f, samples.data(), capacity,
+                                        1.03125f, 0.0f, 0.0f, state);
+  check(bits(value) == bits(0.96875f), "tape keeps fractional taps at a large write index");
+
+#if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
+  float invalidDelayState[4] = {0.0f, 0.0f, kDelaySamples, 0.0f};
+  const float invalidDelay = rpdsp::delay_tape(0.0f, samples.data(), capacity,
+      std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, invalidDelayState);
+  check(bits(invalidDelay) == bits(1.0f), "tape clamps a NaN delay to its one-sample minimum");
+#endif
+}
+
+void longBbdCoverage() {
+  constexpr int kLongCapacity = 1440002;
+  {
+    std::vector<float> samples(kLongCapacity);
+    samples[1048578] = 1.0f;
+    rpdsp::BbdDelayState state;
+    state.writePosition = 1048576.0;
+    const float value = rpdsp::delay_bbd_precise(0.0f, samples.data(), kLongCapacity, 0.05f, 0.0f, state);
+    check(std::fabs(value - 0.05f) < 1e-7f, "BBD advances its slow clock at a large write index");
+  }
+
+  rpdsp::LongBbdDelay delay(kLongCapacity);
+  delay.prepare(48000.0f);
+  delay.setClock(1.0f);
+  constexpr float kImpulse = 0x1.000002p-1f;
+  check(bits(delay.process(kImpulse)) == 0, "BBD has no immediate output");
+  for (int i = 1; i < kLongCapacity - 2; ++i) {
+    check(bits(delay.process(0.0f)) == 0, "BBD has no early output");
+  }
+  // The phase is two stages short of wrapping. At this ring size a single
+  // float phase would round every 0.05 step away and never read the impulse.
+  delay.setClock(0.05f);
+  float peak = 0.0f;
+  for (int i = 0; i < 40; ++i) peak = std::max(peak, delay.process(0.0f));
+  check(std::fabs(peak - kImpulse * 0.8f) < 1e-7f, "long BBD clocks out the impulse");
+
+  rpdsp::LongBbdDelay shortDelay(8);
+  shortDelay.prepare(48000.0f);
+  shortDelay.process(kImpulse);
+  for (int i = 1; i < 7; ++i) shortDelay.process(0.0f);
+  check(bits(shortDelay.process(0.0f)) == bits(kImpulse * 0.8f), "BBD keeps binary32 signal samples");
+}
+
 // The helper is a partition of unity: constant samples stay constant.
 void partitionOfUnity() {
   for (float frac : {0.0f, 0.125f, 0.5f, 0.75f, 1.0f}) {
@@ -283,6 +380,9 @@ int main(int argc, char** argv) {
   clampedEndpoints();
   wrapAdjacentTaps();
   readerCoverage();
+  longDelayCoverage();
+  longTapeCoverage();
+  longBbdCoverage();
   partitionOfUnity();
 
   const Line cubic = makeCubicLine();
