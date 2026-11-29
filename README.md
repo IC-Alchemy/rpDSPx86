@@ -113,7 +113,6 @@ Most modules follow the same lifecycle: construct, `prepare(sampleRate)` once, t
 * **Sequencing, UI & Utils:** `gate_pattern.h`, `rhythm_sequencer.h`, `parameter_track.h`, `scale_table.h`, `control_surface.h`, `knob_bank.h`, `pickup_knob.h`, `joystick_recorder.h`, `parameter_smoother.h`, `analysis.h`, `algorithm.h`, `realtime.h`, `config.h`.
 
 Host checks and benchmark details live in [tests/README.md](tests/README.md).
-The original hardware integration notes are in [docs/](docs/).
 
 ## Conventions & gotchas
 

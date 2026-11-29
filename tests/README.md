@@ -164,8 +164,7 @@ If LeakSanitizer is unavailable in a restricted container, disable leak
 detection explicitly and report that limitation separately from ASan/UBSan.
 
 Firmware acceptance still needs an ARM build, linked SRAM/stack checks and
-real hardware timing/listening. See the
-[integration plan](../docs/pico2seq-reverb-plan.md).
+real hardware timing/listening.
 
 ## Optimization results, 2026-09-29
 
