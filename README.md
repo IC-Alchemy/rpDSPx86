@@ -28,22 +28,22 @@ Add the checkout with CMake's `add_subdirectory()` and link
 CPU flags. For direct header use, add `src/` to your include path. Define
 `NOMINMAX` before including `windows.h` in the same translation unit.
 
-## Amblemic
+## Alembic
 
 Point the existing `ALEMBIC_RPDSP_DIR` cache entry at the rpDSPx86 checkout
-and build Amblemic as usual.
+and build Alembic as usual.
 
 ```powershell
-cmake -S C:/path/to/Amblemic -B build-amblemic -G "Visual Studio 17 2022" -A x64 "-DALEMBIC_RPDSP_DIR=C:/path/to/rpDSPx86"
-cmake --build build-amblemic --config Release
-ctest --test-dir build-amblemic -C Release --output-on-failure
+cmake -S C:/path/to/Alembic -B build-alembic -G "Visual Studio 17 2022" -A x64 "-DALEMBIC_RPDSP_DIR=C:/path/to/rpDSPx86"
+cmake --build build-alembic --config Release
+ctest --test-dir build-alembic -C Release --output-on-failure
 ```
 
-This uses Amblemic's existing compile flags. Apply the CPU profile in
-Amblemic's own build settings to tune its executable. Its existing
+This uses Alembic's existing compile flags. Apply the CPU profile in
+Alembic's own build settings to tune its executable. Its existing
 `DarkReverb<65536, DarkReverbStorage::Float>`, `Delay<Capacity>`, and
 `TapeDelay<Capacity>` calls work through the include-path override. The app's
-free-time delay limit is 2 seconds. Showing longer times in Amblemic requires
+free-time delay limit is 2 seconds. Showing longer times in Alembic requires
 changing its parameter ranges and delay capacities.
 
 ## Float reverb and long delays
