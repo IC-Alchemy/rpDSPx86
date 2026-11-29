@@ -9,7 +9,7 @@
 // that used to be copy-pasted into every Examples/*/World.h. New sketches
 // should derive from rpdsp::World and let GardenEngine host it.
 //
-// Threading contract (see Docs/realtime_rules.md):
+// Threading contract:
 //   Every method below is called from Core 0, inside the audio path, EXCEPT
 //   prepare(), which is called once from Core 0 setup() before audio starts.
 //   No method may block, allocate, or touch Serial. Parameters arrive

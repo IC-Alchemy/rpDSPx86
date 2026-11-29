@@ -59,7 +59,7 @@ class CallbackPerformanceMeter {
 };
 
 // Deadline budget in microseconds for one block of blockSizeFrames at
-// sampleRate, per Docs/realtime_rules.md's "Deadline Budget" table.
+// sampleRate: the time one block lasts at that rate.
 inline float callbackBudgetUs(int blockSizeFrames, float sampleRate) {
   return 1.0e6f * static_cast<float>(blockSizeFrames) / sampleRate;
 }

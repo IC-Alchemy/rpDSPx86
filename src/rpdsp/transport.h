@@ -1,6 +1,6 @@
 // transport.h — uClock's tick, published where DSP code can read it
 // ---------------------------------------------------------------------------
-// uClock is the timebase for this repo (see the root AGENTS.md). Its callback
+// uClock is the timebase in firmware that uses rpdsp. Its callback
 // runs in a hardware-timer ISR, which is the wrong place to do musical work:
 // a world's trigger action clears filter and delay state that Core 0 is
 // concurrently reading inside processFrame(). So the ISR does one thing —

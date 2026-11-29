@@ -15,8 +15,7 @@
 // worlds use — stays portable and host-testable. Do not include this from a
 // world; worlds read rpdsp::transport and know nothing about the clock source.
 //
-// See the root AGENTS.md ("uClock is the king of time") and
-// libraries/uClock/README.md.
+// See uClock's own README for its API.
 
 #pragma once
 

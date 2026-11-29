@@ -1,7 +1,7 @@
 // gate_pattern.h — step-mask storage for trigger/gate patterns
 // ---------------------------------------------------------------------------
 // STORAGE ONLY. This class holds a mask; it does not own a playhead, because
-// uClock does (see the root AGENTS.md and rpdsp/transport.h). The caller
+// uClock does (see rpdsp/transport.h). The caller
 // derives the step from the tick and indexes in:
 //
 //   const auto t = rpdsp::transport::read();
