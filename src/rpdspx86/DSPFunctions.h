@@ -28,13 +28,36 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 #include "algorithm.h"
+#include "interpolation.h"
 #include "realtime.h"
 
 namespace rpdspx86 {
+
+namespace detail {
+
+inline constexpr double kRecipeTwoPi = 6.2831853071795864769;
+inline constexpr float kRecipeMaxCutoff = 0.99f * kPi;
+
+inline float recipeSine(double phase) {
+    return static_cast<float>(std::sin(kRecipeTwoPi * phase));
+}
+
+inline float wrapRecipePhase(double phase) {
+    const float wrapped = static_cast<float>(phase - std::floor(phase));
+    // Do not turn rounding near the upper endpoint into a premature wrap.
+    return std::min(wrapped, 0x1.fffffep-1f);
+}
+
+inline double warpRecipeCutoff(double w) {
+    return std::tan(0.5 * std::max(0.0, std::min(w, static_cast<double>(kRecipeMaxCutoff))));
+}
+
+}  // namespace detail
 
 // Preserve a one-pole's time constant when moving from 48 kHz to another
 // sample rate. Setup/control rate only (log/exp); endpoints remain exact.
@@ -89,29 +112,35 @@ inline float comp_feedback(float x, float thresh, float amount, float* state) {
 
 // FILTERS
 //
-// Chamberlin SVF with soft-clipped resonance path only: resonance
-// compresses musically instead of screaming, passband stays clean —
-// mellow acid filter. w = 2*pi*fc/fs, clamped 0..0.89; res clamped 0..1.
-// Zero-init state[2]: bandpass, lowpass integrators.
+// Trapezoidal SVF with nonlinear damping confined to the resonance path.
+// w = 2*pi*fc/fs, clamped to 99% of Nyquist; res clamped 0..1.
+// Zero-init state[2]: bandpass, lowpass integrator memories.
 inline float filt_diodesvf(float x, float w, float res, float* state) {
-    w = clamp(w, 0.0f, 0.89f);                          // hard precondition: w < 0.9
-    res = clamp01(res);
-    float lp = state[1] + w * state[0];
-    float sat = fastTanh(state[0]);
-    float hp = x - lp - (2.0f - 2.0f * res) * sat;
-    state[0] += w * hp;
-    state[1] = lp;
-    state[0] = zapDenormal(state[0]);
-    state[1] = zapDenormal(state[1]);
-    return lp;
+    const double g = detail::warpRecipeCutoff(w);
+    const double norm = 1.0 + g * g;
+    const double drive = (state[0] + g * (static_cast<double>(x) - state[1])) / norm;
+    const double beta = g * (2.0 - 2.0 * clamp01(res)) / norm;
+    // Solve bp + beta*tanh(bp) = drive in the current sample. The residual
+    // is strictly increasing and its derivative lies in [1, 2].
+    double bp = drive;
+    if (beta != 0.0) {
+        for (int i = 0; i < 6; ++i) {
+            const double sat = std::tanh(bp);
+            bp -= ((bp - drive) + beta * sat) / (1.0 + beta * (1.0 - sat * sat));
+        }
+    }
+    const double lp = state[1] + g * bp;
+    state[0] = zapDenormal(static_cast<float>(2.0 * bp - state[0]));
+    state[1] = zapDenormal(static_cast<float>(2.0 * lp - state[1]));
+    return static_cast<float>(lp);
 }
 
 
-// Chamberlin integration coefficients. Factory limits them to [0,0.89].
+// Formant center frequencies in radians/sample (w = 2*pi*f/fs).
 struct VowelFilterCoefficients { float first = 0.105f, second = 0.151f; };
 
 // Setup/control rate: vowel clamped 0..4, including the exact 'u' endpoint.
-// Scale the original 48 kHz tuning; the Chamberlin tuning is approximate.
+// Preserve the original nominal 48 kHz formants in Hz across sample rates.
 inline VowelFilterCoefficients make_filt_vowel_coefficients(float vowel, float sampleRate = 48000.0f) {
     static const float w1[5] = {0.105f, 0.052f, 0.046f, 0.059f, 0.043f};
     static const float w2[5] = {0.151f, 0.209f, 0.223f, 0.105f, 0.092f};
@@ -119,25 +148,22 @@ inline VowelFilterCoefficients make_filt_vowel_coefficients(float vowel, float s
     const int i = (v >= 4.0f) ? 3 : (int)v;
     const float f = v - (float)i;
     const float scale = 48000.0f / safeSampleRate(sampleRate);
-    return {clamp((w1[i] + f * (w1[i + 1] - w1[i])) * scale, 0.0f, 0.89f),
-            clamp((w2[i] + f * (w2[i + 1] - w2[i])) * scale, 0.0f, 0.89f)};
+    return {clamp((w1[i] + f * (w1[i + 1] - w1[i])) * scale, 0.0f, detail::kRecipeMaxCutoff),
+            clamp((w2[i] + f * (w2[i + 1] - w2[i])) * scale, 0.0f, detail::kRecipeMaxCutoff)};
 }
 
-// Vowel formant filter: two bandpasses morphing through a-e-i-o-u.
-// Zero-init state[4]: first BP/LP, second BP/LP integrators.
+// Vowel formant filter: two prewarped trapezoidal bandpasses morphing through
+// a-e-i-o-u. Zero-init state[4]: first BP/LP, second BP/LP integrator memories.
 inline float filt_vowel(float x, const VowelFilterCoefficients& coeff, float* state) {
-    const float a = coeff.first, b = coeff.second;
-    float lp0 = state[1] + a * state[0];
-    state[0] += a * (x - lp0 - 0.08f * state[0]);
-    state[1] = lp0;
-    float lp1 = state[3] + b * state[2];
-    state[2] += b * (x - lp1 - 0.08f * state[2]);
-    state[3] = lp1;
-    state[0] = zapDenormal(state[0]);
-    state[1] = zapDenormal(state[1]);
-    state[2] = zapDenormal(state[2]);
-    state[3] = zapDenormal(state[3]);
-    return state[0] + 0.7f * state[2];
+    const auto bandpass = [x](float w, float* s) {
+        const double g = detail::warpRecipeCutoff(w);
+        const double bp = (s[0] + g * (static_cast<double>(x) - s[1])) / (1.0 + g * (g + 0.08));
+        const double lp = s[1] + g * bp;
+        s[0] = zapDenormal(static_cast<float>(2.0 * bp - s[0]));
+        s[1] = zapDenormal(static_cast<float>(2.0 * lp - s[1]));
+        return bp;
+    };
+    return static_cast<float>(bandpass(coeff.first, state) + 0.7 * bandpass(coeff.second, state + 2));
 }
 
 inline float filt_vowel(float x, float vowel, float* state) {
@@ -166,23 +192,18 @@ inline PhaseDistortionCoefficients make_osc_pdmorph_coefficients(float shape) {
 inline float osc_pdmorph(float inc, const PhaseDistortionCoefficients& c, float* state) {
     float p = wrap01(state[0] + clamp(inc, -0.5f, 0.5f));
     state[0] = p;
-    float w = (p < c.knee) ? p * c.risingSlope : 0.5f + (p - c.knee) * c.fallingSlope;
-    return sinNormalizedPhase(wrap01(w));
+    const double w = (p < c.knee) ? static_cast<double>(p) * c.risingSlope
+                                 : 0.5 + (static_cast<double>(p) - c.knee) * c.fallingSlope;
+    return detail::recipeSine(w);
 }
 
 inline float osc_pdmorph(float inc, float shape, float* state) {
     // The many clean body/sub/modulator oscillators need only a phase and sine.
     if (shape <= 0.0f) {
         state[0] = wrap01(state[0] + clamp(inc, -0.5f, 0.5f));
-        return sinNormalizedPhase(state[0]);
+        return detail::recipeSine(state[0]);
     }
-    // Keep the uncached API at one division per sample for callers that
-    // intentionally modulate shape at audio rate.
-    const float p = wrap01(state[0] + clamp(inc, -0.5f, 0.5f));
-    state[0] = p;
-    const float k = 0.5f - clamp01(shape) * 0.49f;
-    const float w = (p < k) ? p * (0.5f / k) : 0.5f + (p - k) * (0.5f / (1.0f - k));
-    return sinNormalizedPhase(wrap01(w));
+    return osc_pdmorph(inc, make_osc_pdmorph_coefficients(shape), state);
 }
 
  // Feedback-FM Operator
@@ -194,10 +215,9 @@ inline float osc_pdmorph(float inc, float shape, float* state) {
 inline float osc_fbfm(float inc, float fbk, float mod, float* state) {
     float p = wrap01(state[0] + clamp(inc, -0.5f, 0.5f));
     state[0] = p;
-    float ph = p + mod;
-    if (fbk != 0.0f) ph += fbk * 0.5f * (state[1] + state[2]);
-    // An unmodulated operator is already normalized by the accumulator wrap.
-    float y = sinNormalizedPhase((fbk == 0.0f && mod == 0.0f) ? p : wrap01(ph));
+    const double feedback = 0.5 * fbk * (static_cast<double>(state[1]) + state[2]);
+    const double ph = p + (static_cast<double>(mod) - std::floor(mod)) + (feedback - std::floor(feedback));
+    float y = detail::recipeSine(ph);
     state[2] = state[1]; state[1] = y;
     return y;
 }
@@ -217,7 +237,7 @@ inline float osc_chaosdrift(float inc, float chaos, float* state) {
         state[1] = (3.6f + 0.4f * chaos) * z * (1.0f - z) * 0.99f;
     }
     state[0] = wrap01(p);
-    return sinNormalizedPhase(state[0]);
+    return detail::recipeSine(state[0]);
 }
 
 
@@ -234,7 +254,7 @@ inline float osc_morphtsq(float inc, float skew, float drive, float* state) {
     float k = 0.5f + 0.49f * skew;
     float tri = (p < k) ? p / k : (1.0f - p) / (1.0f - k);
     float d = 1.0f + fmaxf(drive, 0.0f);
-    return fastTanh((2.0f * tri - 1.0f) * d) / fastTanh(d);
+    return std::tanh((2.0f * tri - 1.0f) * d) / std::tanh(d);
 }
 
 
@@ -252,26 +272,49 @@ inline float osc_tzfm(float inc, float fm, float* state) {
     state[1] = zapDenormal(state[1]);
     float p = wrap01(state[0] + raw - state[1]);
     state[0] = p;
-    return sinNormalizedPhase(p);
+    return detail::recipeSine(p);
 }
 
 
 /// DSF Oscillator
 
 
-// DSF oscillator (closed-form summation): a partial series from 3 sines.
+// Band-limited DSF oscillator: a geometric series of spaced partials.
 // bright clamped 0..0.94 = spectral rolloff; non-integer ratio gives
 // inharmonic spectra. ratio is signed partial spacing (try 0..16).
-// The infinite series is not band-limited. inc clamped +/-0.5 cycles/sample.
+// Partials fade over 0.45..0.5 cycles/sample and are then removed. Fast
+// control modulation can still alias. inc clamped +/-0.5 cycles/sample.
 // Zero-init state[2]: fundamental phase, partial-spacing phase.
 inline float osc_dsf(float inc, float ratio, float bright, float* state) {
     inc = clamp(inc, -0.5f, 0.5f);
-    state[0] = wrap01(state[0] + inc);
-    state[1] = wrap01(state[1] + inc * ratio);
-    float a = clamp(bright, 0.0f, 0.94f);
-    float num = sinNormalizedPhase(state[0]) - a * sinNormalizedPhase(wrap01(state[0] - state[1]));
-    float den = 1.0f + a * a - 2.0f * a * sinNormalizedPhase(wrap01(state[1] + 0.25f));
-    return num * (1.0f - a) / den;
+    const double spacing = static_cast<double>(inc) * ratio;
+    state[0] = detail::wrapRecipePhase(static_cast<double>(state[0]) + inc);
+    state[1] = detail::wrapRecipePhase(state[1] + (spacing - std::floor(spacing)));
+    const double theta = detail::kRecipeTwoPi * state[0];
+    const double step = detail::kRecipeTwoPi * state[1];
+    const double a = clamp(bright, 0.0f, 0.94f);
+    const double gain = 1.0 - a;
+    constexpr int maxPartials = 300;  // omitted normalized tail is below 1e-8 at maximum brightness
+    if (std::max(std::fabs(static_cast<double>(inc)), std::fabs(inc + (maxPartials - 1) * spacing)) <= 0.45) {
+        // All significant partials fit: use the closed form with a
+        // cancellation-free denominator, including coincident partials.
+        const double halfSine = std::sin(0.5 * step);
+        return static_cast<float>(gain * (std::sin(theta) - a * std::sin(theta - step)) /
+                                  (gain * gain + 4.0 * a * halfSine * halfSine));
+    }
+    const double stepCos = std::cos(step), stepSin = std::sin(step);
+    double sinPhase = std::sin(theta), cosPhase = std::cos(theta);
+    double out = 0.0, amplitude = 1.0;
+    for (int h = 0; h < maxPartials && amplitude > 1e-8; ++h, amplitude *= a) {
+        const double freq = inc + h * spacing;
+        if ((freq >= 0.5 && spacing >= 0.0) || (freq <= -0.5 && spacing <= 0.0)) break;
+        const double t = std::max(0.0, std::min(1.0, (0.5 - std::fabs(freq)) * 20.0));
+        out += amplitude * t * t * (3.0 - 2.0 * t) * sinPhase;
+        const double nextSin = sinPhase * stepCos + cosPhase * stepSin;
+        cosPhase = cosPhase * stepCos - sinPhase * stepSin;
+        sinPhase = nextSin;
+    }
+    return static_cast<float>(gain * out);
 }
 
 
@@ -296,7 +339,7 @@ inline float osc_formant(float inc, float finc, float decay, float* state) {
     state[3] = state[3] * 0.8f * (1.0f - rt) + rt;     // fast attack ramp
     state[2] = zapDenormal(state[2]);
     state[3] = zapDenormal(state[3]);
-    return sinNormalizedPhase(state[1]) * state[2] * (1.0f - state[3]);
+    return detail::recipeSine(state[1]) * state[2] * (1.0f - state[3]);
 }
 
 
@@ -304,20 +347,25 @@ inline float osc_formant(float inc, float finc, float decay, float* state) {
 
 
 // Reversing hard sync: at master wrap the slave *reverses direction*
-// instead of resetting. Reversals are sample-quantized, and slope changes
-// still alias. minc = signed master freq/fs, clamped +/-0.5; ratio is the
-// signed slave/master ratio (try 0..16).
+// instead of resetting. Reversals are timed within the sample, but slope
+// changes can still alias. minc = signed master freq/fs, clamped +/-0.5;
+// ratio is the signed slave/master ratio (try 0..16).
 // Zero-init state[3]: master phase, slave phase, direction (0 starts forward).
 inline float osc_revsync(float minc, float ratio, float* state) {
     minc = clamp(minc, -0.5f, 0.5f);
-    float dir = (state[2] == 0.0f) ? 1.0f : state[2];
-    float mp = state[0] + minc;
-    if (mp >= 1.0f || mp < 0.0f) dir = -dir;
-    state[0] = wrap01(mp); state[2] = dir;
-    float sp = state[1] + minc * ratio * dir;
-    sp = wrap01(sp);
-    state[1] = sp;
-    return sinNormalizedPhase(sp);
+    const float dir = state[2] == 0.0f ? 1.0f : state[2];
+    const double mp = static_cast<double>(state[0]) + minc;
+    double travel = minc;
+    state[2] = dir;
+    if (mp >= 1.0 || mp < 0.0) {
+        const double toEdge = (minc > 0.0f ? 1.0 : 0.0) - state[0];
+        travel = 2.0 * toEdge - minc;
+        state[2] = -dir;
+    }
+    const double slaveStep = travel * ratio * dir;
+    state[0] = detail::wrapRecipePhase(mp);
+    state[1] = detail::wrapRecipePhase(state[1] + (slaveStep - std::floor(slaveStep)));
+    return detail::recipeSine(state[1]);
 }
 
 
@@ -358,28 +406,14 @@ inline float osc_prism(float inc, const PrismCoefficients& c, float* state) {
         const float weight = c.weights[h - 1];
         const float fade = clamp01((0.5f - fabsf(inc) * (float)h) * 20.0f);
         if (weight * fade > 0.0f) {
-            out += weight * fade * sinNormalizedPhase(wrap01(state[0] * (float)h));
+            out += weight * fade * detail::recipeSine(static_cast<double>(state[0]) * h);
         }
     }
     return out;
 }
 
 inline float osc_prism(float inc, float focus, float spread, float* state) {
-    // Preserve the original single-pass API for audio-rate spectral controls.
-    inc = clamp(inc, -0.5f, 0.5f);
-    const float center = 1.0f + 5.0f * clamp01(focus);
-    const float width = 1.0f + 5.0f * clamp01(spread);
-    state[0] = wrap01(state[0] + inc);
-    float out = 0.0f, norm = 0.0f;
-    for (int h = 1; h <= 6; ++h) {
-        const float tent = fmaxf(0.0f, 1.0f - fabsf((float)h - center) / width);
-        const float weight = tent * tent;
-        const float fade = clamp01((0.5f - fabsf(inc) * (float)h) * 20.0f);
-        norm += weight;
-        if (weight * fade > 0.0f)
-            out += weight * fade * sinNormalizedPhase(wrap01(state[0] * (float)h));
-    }
-    return out / norm;
+    return osc_prism(inc, make_osc_prism_coefficients(focus, spread), state);
 }
 
 
@@ -426,10 +460,12 @@ inline float res_braid(float x, float g1, float g2, float loss, float couple, fl
 // Modal string resonator with tension nonlinearity: pitch sharpens as it
 // rings louder, like a plucked string. Feed impulses/noise. ZDF SVF core.
 // w = 2*pi*f0/fs (clamped 0..1.19), damp 0.001..0.05, stretch 0..0.3.
+// The stretched cutoff remains below Nyquist.
 // Zero-init state[3]: BP/LP integrators, amplitude follower (rate 0.002/sample).
 inline float res_tension(float x, float w, float damp, float stretch, float* state) {
-    w = clamp(w, 0.0f, 1.19f);                          // hard precondition: w < 1.2
-    float g = 0.5f * w * (1.0f + stretch * state[2]);
+    w = clamp(w, 0.0f, 1.19f);
+    const double bent = w * (1.0 + static_cast<double>(stretch) * state[2]);
+    const float g = static_cast<float>(detail::warpRecipeCutoff(bent));
     float bp = (state[0] + g * (x - state[1])) / (1.0f + g * (g + damp));
     float lp = state[1] + g * bp;
     state[0] = 2.0f * bp - state[0];
@@ -453,13 +489,13 @@ inline float res_tension(float x, float w, float damp, float stretch, float* sta
 inline float gtr_feedback(float x, float w, float bloom, float* state) {
     state[2] += 0.001f * (fabsf(x) - state[2]);        // slow onset
     float regen = fminf(state[2] * bloom * 20.0f, 1.02f);
-    float g = 0.5f * w;
+    const float g = std::tan(0.5f * clamp(w, 0.0f, 1.2f));
     float v = 0.2f * x + regen * state[3];
     float bp = (state[0] + g * (v - state[1])) / (1.0f + g * (g + 0.02f));
     float lp = state[1] + g * bp;
     state[0] = 2.0f * bp - state[0];
     state[1] = 2.0f * lp - state[1];
-    state[3] = fastTanh(bp);
+    state[3] = std::tanh(bp);
     state[0] = zapDenormal(state[0]);
     state[1] = zapDenormal(state[1]);
     state[2] = zapDenormal(state[2]);
@@ -541,10 +577,30 @@ inline TapeDelayCoefficients make_delay_tape_coefficients(float sampleRate) {
 // Tape delay: wow (0.8 Hz) + flutter (6.3 Hz) modulate the read head;
 // regeneration path gets oxide-style LP + soft sat. dly clamped 1..n-2
 // samples; wow clamped 0..min(dly-1, n-2-dly) so BOTH excursions fit.
+// Fractional reads use cubic interpolation, or linear at the history edge.
 // fb typically +/-0.95; larger values saturate the regeneration path.
 // n must be 4..2^24; invalid n returns silence without accessing buf/state.
 // Zero-init buf[n] + state[4]: wow/flutter phases, write index, oxide LP.
 namespace detail {
+
+// Read by sample age so fractions survive large ring indices. Before writing,
+// tape history spans [1,n]; after writing, diffuse/cloud history spans [0,n-1].
+inline float readRecipeDelay(const float* buf, int n, int wp, double delay, int newest) {
+    const int whole = static_cast<int>(delay);
+    const float frac = static_cast<float>(delay - whole);
+    const int oldest = newest + n - 1;
+    const auto tap = [buf, n, wp](int age) {
+        const int index = wp - age;
+        return buf[index < 0 ? index + n : index];
+    };
+    const float y0 = tap(whole);
+    if (frac == 0.0f || whole == oldest) return y0;
+    const float y1 = tap(whole + 1);
+    if (whole > newest && whole + 2 <= oldest) {
+        return cubicLagrangeInterpolate(frac, tap(whole - 1), y0, y1, tap(whole + 2));
+    }
+    return lerp(y0, y1, frac);
+}
 
 inline float delayTape(float x, float* buf, int n, double dly, float wow, float fb,
                        const TapeDelayCoefficients& coeff, float* state) {
@@ -554,19 +610,11 @@ inline float delayTape(float x, float* buf, int n, double dly, float wow, float 
     wow = clamp(wow, 0.0f, static_cast<float>(std::min(dly - 1.0, maxDelay - dly)));
     state[0] = wrap01(state[0] + coeff.wowInc);
     state[1] = wrap01(state[1] + coeff.flutterInc);
-    float t0 = 2.0f * state[0]; if (t0 > 1.0f) t0 -= 2.0f;
-    float t1 = 2.0f * state[1]; if (t1 > 1.0f) t1 -= 2.0f;
-    float mod = wow * (2.8f * t0 * (1.0f - fabsf(t0)) + 1.2f * t1 * (1.0f - fabsf(t1)));
-    int wp = (int)state[2];
-    // Double positions keep wow/flutter fractions at multi-second offsets.
-    double rp = wp - std::max(1.0, std::min(dly + mod, maxDelay));
-    if (rp < 0.0) rp += n;
-    if (rp >= n) rp = 0.0;                         // tiny negative rp can round to n
-    int r0 = (int)rp, r1 = r0 + 1; r1 -= n * (r1 >= n);
-    float fr = static_cast<float>(rp - r0);
-    float out = buf[r0] + fr * (buf[r1] - buf[r0]);
+    const double mod = wow * (0.7 * recipeSine(state[0]) + 0.3 * recipeSine(state[1]));
+    const int wp = static_cast<int>(state[2]);
+    const float out = readRecipeDelay(buf, n, wp, std::max(1.0, std::min(dly + mod, maxDelay)), 1);
     state[3] += coeff.oxide * (out - state[3]);
-    buf[wp] = x + fastTanh(state[3] * fb);
+    buf[wp] = x + std::tanh(state[3] * fb);
     state[2] = static_cast<float>(wp + 1 == n ? 0 : wp + 1);
     state[3] = zapDenormal(state[3]);
     return out;
@@ -617,14 +665,14 @@ inline float fx_swarm(float x, float color, float regen, float* state) {
 
 
 // Prime-tap diffuser: 4 sign-alternating taps at prime offsets smear
-// transients into instant ambience — a reverb impression for 4 buffer
-// reads. size clamped 0..min(1,(n-2)/1980); mix 0..1 (additive wet gain).
+// transients into instant ambience. Fractional taps use cubic interpolation
+// where history permits, so size changes don't jump by whole samples.
+// size clamped 0..min(1,(n-2)/1980); mix 0..1 (additive wet gain).
 // n must be 3..2^24; invalid n returns dry input without accessing storage.
 // Zero-init buf[n] + state[1]: write index.
 inline float fx_diffuse(float x, float* buf, int n, float size, float mix, float* state) {
     if (n < 3 || n > 16777216) return x;
-    // Clamp size so the largest prime tap (1979*size + 1) fits inside the
-    // ring after a single wrap: hard precondition n > 1980*size + 2.
+    // Keep the largest tap (1979*size + 1) within the retained history.
     const float sizeMax = fminf(1.0f, (float)(n - 2) * (1.0f / 1980.0f));
     size = clamp(size, 0.0f, sizeMax);
     int wp = (int)state[0];
@@ -634,9 +682,8 @@ inline float fx_diffuse(float x, float* buf, int n, float size, float mix, float
     static const float gn[4]  = {0.45f, -0.38f, 0.31f, -0.26f};
     float wet = 0.0f;
     for (int i = 0; i < 4; ++i) {
-        float rp = (float)wp - off[i] * size - 1.0f;
-        rp += (float)n * (float)(rp < 0.0f);
-        wet += gn[i] * buf[(int)rp];
+        const double delay = 1.0 + static_cast<double>(off[i]) * size;
+        wet += gn[i] * detail::readRecipeDelay(buf, n, wp, delay, 0);
     }
     return x + mix * wet;
 }
@@ -647,14 +694,13 @@ inline float fx_diffuse(float x, float* buf, int n, float size, float mix, float
 
 // Grain-cloud tap: 3 slowly wandering read taps over a ring buffer —
 // doppler from the tap motion smears any input into a texture cloud with
-// zero grain scheduling. spread clamped 0..n-4 samples.
+// zero grain scheduling. Uses cubic interpolation and starts at a two-sample
+// lag. spread clamped 0..n-4 samples.
 // n must be 4..2^24; invalid n returns silence without accessing storage/RNG.
 // Zero-init buf[n] + state[4]: write index, three tap lags (rate 0.0003/sample).
 inline float gran_cloud(float x, float* buf, int n, float spread, uint32_t* rng, float* state) {
     if (n < 4 || n > 16777216) return 0.0f;
-    // Hard precondition: spread < n-4 so each wandering tap wraps to a
-    // valid index after a single wrap.
-    spread = clamp(spread, 0.0f, fmaxf(0.0f, (float)(n - 4)));
+    spread = clamp(spread, 0.0f, static_cast<float>(n - 4));
     int wp = (int)state[0];
     buf[wp] = x;
     state[0] = (float)((wp + 1) % n);
@@ -662,15 +708,12 @@ inline float gran_cloud(float x, float* buf, int n, float spread, uint32_t* rng,
     for (int i = 0; i < 3; ++i) {
         uint32_t r = *rng * 1664525u + 1013904223u; *rng = r;
         float tgt = (float)(r >> 8) * (1.0f / 16777216.0f) * spread + 2.0f;
-        state[1 + i] += 0.0003f * (tgt - state[1 + i]);
-        float rp = (float)wp - state[1 + i];
-        rp += (float)n * (float)(rp < 0.0f);
-        if (rp >= (float)n) rp = 0.0f;              // tiny startup lag can round to n
-        int r0 = (int)rp, r1 = r0 + 1; r1 -= n * (r1 >= n);
-        float fr = rp - (float)r0;
-        out += buf[r0] + fr * (buf[r1] - buf[r0]);
+        float& lag = state[1 + i];
+        if (lag == 0.0f) lag = 2.0f;
+        lag += 0.0003f * (tgt - lag);
+        out += detail::readRecipeDelay(buf, n, wp, lag, 0);
     }
-    return out * 0.577f;                               // ~1/sqrt(3)
+    return out * 0.5773502691896258f;                   // 1/sqrt(3)
 }
 
 
@@ -682,8 +725,8 @@ inline float gran_cloud(float x, float* buf, int n, float spread, uint32_t* rng,
 struct FrequencyShiftCoefficients { float cosine = 1.0f, sine = 0.0f; };
 
 inline FrequencyShiftCoefficients make_fx_freqshift_coefficients(float inc) {
-    const float angle = kTwoPi * clamp(inc, -0.5f, 0.5f);
-    return {cosf(angle), sinf(angle)};
+    const double angle = detail::kRecipeTwoPi * clamp(inc, -0.5f, 0.5f);
+    return {static_cast<float>(std::cos(angle)), static_cast<float>(std::sin(angle))};
 }
 
 // Frequency shifter: 8-section IIR Hilbert pair + quadrature carrier.
@@ -710,24 +753,21 @@ inline float fx_freqshift(float x, const FrequencyShiftCoefficients& coeff, floa
         q = y;
     }
     float id = state[32]; state[32] = i;               // 1-sample delay on I path
-    float c = state[33], sn = state[34];
-    if (c * c + sn * sn < 0.25f) { c = 1.0f; sn = 0.0f; }   // zero-init revive
-    float c2 = coeff.cosine * c - coeff.sine * sn;
-    float s2 = coeff.sine * c + coeff.cosine * sn;
-    float g = 1.5f - 0.5f * (c2 * c2 + s2 * s2);       // cheap renorm
-    state[33] = c2 * g; state[34] = s2 * g;
-    for (int k = 0; k < 35; ++k) state[k] = zapDenormal(state[k]);
+    double c = state[33], sn = state[34];
+    if (c == 0.0 && sn == 0.0) c = 1.0;               // zero-init revive
+    const double c2 = coeff.cosine * c - coeff.sine * sn;
+    const double s2 = coeff.sine * c + coeff.cosine * sn;
+    const double norm = std::sqrt(c2 * c2 + s2 * s2);
+    state[33] = static_cast<float>(c2 / norm);
+    state[34] = static_cast<float>(s2 / norm);
+    for (int k = 0; k < 33; ++k) state[k] = zapDenormal(state[k]);
     return id * state[33] - q * state[34];
 }
 
-// Compatible audio-rate modulation entry point: inc = signed shift Hz/fs,
-// clamped +/-0.5. Shared polynomial sines avoid per-sample libm calls.
-// Use the coefficient overload for fixed/control-rate shifts and best tuning.
+// Audio-rate modulation entry point: inc = signed shift Hz/fs, clamped +/-0.5.
+// Both entry points use the same carrier tuning.
 inline float fx_freqshift(float x, float inc, float* state) {
-    const float phase = wrap01(clamp(inc, -0.5f, 0.5f));
-    const FrequencyShiftCoefficients coeff{
-        sinNormalizedPhase(wrap01(phase + 0.25f)), sinNormalizedPhase(phase)};
-    return fx_freqshift(x, coeff, state);
+    return fx_freqshift(x, make_fx_freqshift_coefficients(inc), state);
 }
 
 // Diode Ring Mod
@@ -899,15 +939,32 @@ inline float lfo_hesitate(float rate, float linger, float memory, uint32_t* rng,
 
 // Lorenz chaos source with AGC: output stays ~+/-1 at any rate setting
 // instead of the raw attractor's wild scale. Self-starts from zero state.
-// rate 0.0001 (slow CV) .. 0.01 (audio growl), explicit Euler integration.
+// Integration step clamped 0..0.01 (0 pauses the attractor); uses RK4.
 // Zero-init state[4]: attractor x/y/z, amplitude follower (rate 0.001/sample).
 // Output is limited to +/-1.5; its level is approximate, especially at startup.
 inline float chaos_lorenz(float rate, float* state) {
-    float x = state[0] + (float)(state[0] == 0.0f) * 0.01f;
-    float y = state[1], z = state[2];
-    state[0] = x + rate * 10.0f * (y - x);
-    state[1] = y + rate * (x * (28.0f - z) - y);
-    state[2] = z + rate * (x * y - 2.6667f * z);
+    struct Point { double x, y, z; };
+    const auto slope = [](Point p) -> Point {
+        return {10.0 * (p.y - p.x), p.x * (28.0 - p.z) - p.y, p.x * p.y - (8.0 / 3.0) * p.z};
+    };
+    const auto advance = [](Point p, Point k, double h) -> Point {
+        return {p.x + h * k.x, p.y + h * k.y, p.z + h * k.z};
+    };
+    const double h = clamp(rate, 0.0f, 0.01f);
+    if (h > 0.0) {
+        Point p{state[0], state[1], state[2]};
+        if (p.x == 0.0 && p.y == 0.0 && p.z == 0.0) p.x = 0.01;
+        const Point a = slope(p);
+        const Point b = slope(advance(p, a, 0.5 * h));
+        const Point c = slope(advance(p, b, 0.5 * h));
+        const Point d = slope(advance(p, c, h));
+        p = advance(p, {a.x + 2.0 * (b.x + c.x) + d.x,
+                        a.y + 2.0 * (b.y + c.y) + d.y,
+                        a.z + 2.0 * (b.z + c.z) + d.z}, h / 6.0);
+        state[0] = static_cast<float>(p.x);
+        state[1] = static_cast<float>(p.y);
+        state[2] = static_cast<float>(p.z);
+    }
     state[3] += 0.001f * (fabsf(state[0]) - state[3]); // level tracker
     return fmaxf(-1.5f, fminf(1.5f, state[0] / (1.25f * state[3] + 1e-4f)));
 }

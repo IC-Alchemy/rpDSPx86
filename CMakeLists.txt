@@ -62,7 +62,7 @@ endif()
 
 if(RPDSPX86_BUILD_TESTS)
   enable_testing()
-  foreach(test_name IN ITEMS compressor_stereo_test dark_reverb_test delay_line_test envelope_test pitch_detector_test)
+  foreach(test_name IN ITEMS compressor_stereo_test dark_reverb_test delay_line_test dsp_functions_test envelope_test pitch_detector_test)
     rpdspx86_add_host_program(${test_name})
     add_test(NAME ${test_name} COMMAND ${test_name})
   endforeach()
