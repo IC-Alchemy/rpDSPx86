@@ -111,7 +111,7 @@ void exercise(float sampleRate) {
       digest(outR[k]);
     }
     pos += count;
-    // Mix APIs on one object, including pending odd-sample state.
+    // Mix APIs on one object, without aligning to block boundaries.
     if (pos < frames && step % 3 == 0) {
       const auto a = scalar->process(left[pos], right[pos]);
       const auto b = block->process(left[pos], right[pos]);
@@ -138,7 +138,7 @@ void exercise(float sampleRate) {
   block->reset();
   for (int i = 0; i < 1024; ++i) {
     const auto out = block->process(0.0f, 0.0f);
-    check(out[0] == 0.0f && out[1] == 0.0f, "reset clears pending samples and tail");
+    check(out[0] == 0.0f && out[1] == 0.0f, "reset clears tail");
   }
 }
 
@@ -157,6 +157,93 @@ void tail() {
   }
   check(energy > 1.0e-8 && energy < 100.0, "long tail persists and stays bounded");
 }
+using FloatReverb = rpdspx86::DarkReverb<16384, rpdspx86::DarkReverbStorage::Float>;
+
+void stereoAndTiming() {
+  FloatReverb reverb;
+  reverb.setMix(1.0f);
+  reverb.setModDepth(0.0f);
+  double referenceArrival = 0.0;
+  for (float rate : {48000.0f, 44100.0f, 96000.0f, 192000.0f}) {
+    reverb.prepare(rate);
+    int arrival = -1;
+    for (int i = 0; i < static_cast<int>(0.08f * rate); ++i) {
+      const auto out = reverb.process(i == 0 ? 1.0f : 0.0f, 0.0f);
+      if (arrival < 0 && std::fabs(out[1]) > 1.0e-4f) arrival = i;
+    }
+    check(arrival > 0, "left input reaches the opposite wet channel");
+    const double seconds = arrival / static_cast<double>(rate);
+    if (referenceArrival == 0.0) referenceArrival = seconds;
+    check(std::fabs(seconds - referenceArrival) < 0.0001, "wet timing holds across host rates");
+  }
+
+  reverb.prepare(48000.0f);
+  double sideEnergy = 0.0;
+  for (int i = 0; i < 4800; ++i) {
+    const float x = i == 0 ? 1.0f : 0.0f;
+    const auto out = reverb.process(x, -x);
+    const double side = out[0] - out[1];
+    sideEnergy += side * side;
+  }
+  check(sideEnergy > 0.001, "anti-phase input is not canceled by a mono downmix");
+  reverb.setWidth(0.0f);
+  const auto mono = reverb.process(0.0f, 0.0f);
+  check(mono[0] == mono[1], "zero width collapses the wet output to mono");
+}
+
+void wetBandwidth() {
+  FloatReverb reverb;
+  reverb.setMix(1.0f);
+  reverb.setDampingHz(21600.0f);
+  reverb.setModDepth(0.0f);
+  reverb.prepare(48000.0f);
+  const auto energyAt = [&reverb](float hz) {
+    reverb.reset();
+    double energy = 0.0;
+    // Measure after filter startup but before the first diffuser echo so
+    // comb peaks/nulls from the room do not dominate the comparison.
+    for (int i = 0; i < 192; ++i) {
+      const float sample = std::sin(rpdspx86::kTwoPi * hz * i / 48000.0f);
+      const auto out = reverb.process(sample, 0.0f);
+      if (i >= 96) energy += out[0] * out[0];
+    }
+    return energy;
+  };
+  check(energyAt(18000.0f) > 0.25 * energyAt(1000.0f), "wet bandwidth not limited by half-rate resampling");
+}
+
+void freezeTail(float depth, float rate) {
+  FloatReverb frozen, decaying;
+  for (auto* reverb : {&frozen, &decaying}) {
+    reverb->setMix(1.0f);
+    reverb->setDecaySeconds(1.0f);
+    reverb->setModDepth(depth);
+    reverb->setModRateHz(rate);
+    reverb->prepare(48000.0f);
+  }
+  double earlyHeld = 0.0, held = 0.0, decayed = 0.0;
+  for (int i = 0; i < 48000 * 20; ++i) {
+    if (i == 4800) frozen.setFreeze(true);
+    const float x = i == 0 ? 1.0f : 0.0f;
+    const auto a = frozen.process(x, x);
+    const auto b = decaying.process(x, x);
+    if (i >= 48000 && i < 48000 * 2) earlyHeld += a[0] * a[0] + a[1] * a[1];
+    if (i >= 48000 * 19) {
+      held += a[0] * a[0] + a[1] * a[1];
+      decayed += b[0] * b[0] + b[1] * b[1];
+    }
+  }
+  if (!(held > 1.0e-5 && held < 2.0 * earlyHeld && held > 100.0 * decayed)) {
+    std::fprintf(stderr, "freeze check at depth %.2f / %.2f Hz: early %.6g, held %.6g, decaying %.6g\n",
+                 depth, rate, earlyHeld, held, decayed);
+    check(false, "freeze sustains an existing tail without runaway gain");
+  }
+  frozen.reset();
+  for (int i = 0; i < 48000; ++i) {
+    const auto out = frozen.process(0.5f, -0.5f);
+    check(out[0] == 0.0f && out[1] == 0.0f, "fully frozen tank rejects new input");
+  }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -167,7 +254,7 @@ int main(int argc, char** argv) {
   }
   using rpdspx86::DarkReverbStorage;
 #if defined(__x86_64__) || defined(_M_X64)
-  check(rpdspx86::DarkReverb<>::kBufferBytes == 16384 * sizeof(float), "x86-64 defaults to Float storage");
+  check(rpdspx86::DarkReverb<>::kBufferBytes == FloatReverb::kBufferBytes, "x86-64 defaults to Float storage");
 #endif
   for (float rate : {8000.0f, 44100.0f, 48000.0f, 96000.0f}) {
     exercise<4096, DarkReverbStorage::Half>(rate);
@@ -179,6 +266,10 @@ int main(int argc, char** argv) {
   }
   tail<DarkReverbStorage::Half>();
   tail<DarkReverbStorage::Float>();
+  stereoAndTiming();
+  wetBandwidth();
+  freezeTail(0.5f, 0.5f);
+  freezeTail(1.0f, 5.0f);
   std::printf("PASS dark reverb; deterministic output hash %016llx\n", static_cast<unsigned long long>(hash));
   std::printf("object bytes: Half=%zu Float=%zu\n", sizeof(rpdspx86::DarkReverb<16384, DarkReverbStorage::Half>),
               sizeof(rpdspx86::DarkReverb<16384, DarkReverbStorage::Float>));

@@ -8,9 +8,10 @@ also checks that the umbrella header compiles after `windows.h`.
 `hot_function_hook_test` checks the original firmware hook on hosts using
 the Itanium C++ ABI. Windows builds using the MSVC ABI omit that alignment probe.
 
-## Ryzen 9 reverb measurements
+## Historical half-rate Ryzen 9 reverb measurements
 
-The table reports median nanoseconds per stereo frame on a Ryzen 9 6900HX
+These figures are for the earlier half-rate implementation, not the current
+full-rate stereo tank. The table reports median nanoseconds per stereo frame on a Ryzen 9 6900HX
 running Windows 11. Each case rendered 4,096,000 frames per run at 48 kHz
 in 256-frame blocks using a 16,384-sample tank. Seven interleaved runs used
 one logical processor. The upstream baseline was `9d65268`.
@@ -127,16 +128,19 @@ c++ -std=c++17 -O2 -fstack-usage -Isrc tests/dark_reverb_benchmark.cpp -o build/
 ```
 
 `dark_reverb_test` covers Half/Float, capacities 4096/16384/65536, sample rates
-8/44.1/48/96 kHz, irregular and zero-length blocks, odd pending samples,
-in-place processing, mixed scalar/block calls, all controls including repeated
-targets and freeze, reset/reprepare and an eight-second tail smoke check.
-Normal IEEE builds require bit-identical scalar/block output. Fast-math builds
-permit a small tolerance because reassociation can differ between loops.
-The finite-output check uses exponent bits so `-ffinite-math-only` cannot
-optimize it away. This is not a T60, spectral or hours-long freeze certification.
+8/44.1/48/96 kHz, irregular and zero-length blocks, in-place processing, mixed
+scalar/block calls, all controls including repeated targets, reset/reprepare
+and an eight-second tail smoke check. Signal checks cover opposite-channel
+arrival timing up to 192 kHz, anti-phase input, wet bandwidth with damping
+opened up, and freeze retention and input rejection. Normal IEEE builds
+require bit-identical scalar/block output. Fast-math builds permit a small
+tolerance because reassociation can differ between loops. The finite-output
+check uses exponent bits so `-ffinite-math-only` cannot optimize it away.
+This is not a T60 or hours-long freeze certification.
 
 To compare an optimization with an older revision, compile equivalent test
-sources against each revision's headers. Revisions before the rename use
+sources against each revision's headers. Full-rate output intentionally differs
+from the old half-rate traces. Revisions before the rename use
 `rpdsp` for the header paths and namespace, so the test source must be adapted
 when building against them. Optionally pass a filename to write
 the complete deterministic binary32 output trace:

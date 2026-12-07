@@ -47,11 +47,20 @@ its `DarkReverb<65536, DarkReverbStorage::Float>`, `Delay<Capacity>`, and
 free-time delay limit is 2 seconds. Showing longer times in Alembic requires
 changing its parameter ranges and delay capacities.
 
-## Float reverb and long delays
+## Full-rate stereo reverb and long delays
 
-`DarkReverb<>` defaults to IEEE binary32 tank storage on x64. The half-rate
-tank and its filters still shape the wet signal. Explicit
-`DarkReverbStorage::Half` selects the original binary16 storage.
+`DarkReverb<>` runs at the host sample rate, with separate left and right
+input diffusion paths. The damping control shapes the dark tail without a
+fixed half-band cutoff. On x64, tank storage defaults to IEEE binary32;
+`DarkReverbStorage::Half` selects binary16 storage, not the old half-rate sound.
+
+Call `prepare(sampleRate)` off the audio thread: it allocates the delay buffer
+and clears the tail. Both `process()` overloads render without allocating.
+The `Capacity` template argument still sets the room-size scale: the default
+ring takes about 0.64 seconds to cycle, and you no longer need to double
+`Capacity` at 96 kHz to keep the same timing. `kBufferBytes` reports delay
+storage at 48 kHz; higher rates require proportionally more memory. The
+prepared rate is limited to 1–384 kHz.
 
 Delay buffers store IEEE binary32 samples with a 24-bit significand and a
 floating exponent. Use `LongDelay`, `LongTapeDelay`, `LongBbdDelay`, or
