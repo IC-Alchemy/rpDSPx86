@@ -212,11 +212,16 @@ void wetBandwidth() {
   check(energyAt(18000.0f) > 0.25 * energyAt(1000.0f), "wet bandwidth not limited by half-rate resampling");
 }
 
-void freezeTail(float depth, float rate) {
+using Voicing = rpdspx86::DarkReverbVoicing;
+constexpr std::array<Voicing, 3> kVoices{Voicing::Character, Voicing::Fdn8, Voicing::Fdn12};
+
+void freezeTail(Voicing voice, float depth, float rate) {
   FloatReverb frozen, decaying;
   for (auto* reverb : {&frozen, &decaying}) {
+    reverb->setVoicing(voice);
     reverb->setMix(1.0f);
     reverb->setDecaySeconds(1.0f);
+    reverb->setDecayRatios(0.3f, 0.4f);
     reverb->setModDepth(depth);
     reverb->setModRateHz(rate);
     reverb->prepare(48000.0f);
@@ -234,14 +239,131 @@ void freezeTail(float depth, float rate) {
     }
   }
   if (!(held > 1.0e-5 && held < 2.0 * earlyHeld && held > 100.0 * decayed)) {
-    std::fprintf(stderr, "freeze check at depth %.2f / %.2f Hz: early %.6g, held %.6g, decaying %.6g\n",
-                 depth, rate, earlyHeld, held, decayed);
+    std::fprintf(stderr, "freeze voice %d at depth %.2f / %.2f Hz: early %.6g, held %.6g, decaying %.6g\n",
+                 static_cast<int>(voice), depth, rate, earlyHeld, held, decayed);
     check(false, "freeze sustains an existing tail without runaway gain");
   }
   frozen.reset();
   for (int i = 0; i < 48000; ++i) {
     const auto out = frozen.process(0.5f, -0.5f);
     check(out[0] == 0.0f && out[1] == 0.0f, "fully frozen tank rejects new input");
+  }
+}
+template <std::size_t N>
+void checkMatrix() {
+  constexpr auto matrix = rpdspx86::dark_reverb_detail::fdnSigns<N>();
+  for (std::size_t r = 0; r < N; ++r) {
+    for (std::size_t c = 0; c < N; ++c) {
+      float dot = 0.0f;
+      for (std::size_t i = 0; i < N; ++i) dot += matrix[r][i] * matrix[c][i];
+      check(dot == (r == c ? static_cast<float>(N) : 0.0f), "FDN feedback matrix is orthogonal after normalization");
+    }
+  }
+}
+
+template <rpdspx86::DarkReverbStorage Storage>
+void switchVoicings() {
+  using Reverb = rpdspx86::DarkReverb<16384, Storage>;
+  std::array<Reverb, 3> refs;
+  Reverb scalar, block;
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    refs[i].setVoicing(kVoices[i]);
+    check(refs[i].voicing() == kVoices[i], "voicing setter before prepare");
+    refs[i].setMix(1.0f);
+    refs[i].prepare(48000.0f);
+  }
+  for (auto* reverb : {&scalar, &block}) {
+    reverb->setVoicing(static_cast<Voicing>(77));
+    check(reverb->voicing() == Voicing::Character, "invalid voicing leaves the current choice unchanged");
+    reverb->setMix(1.0f);
+    reverb->prepare(48000.0f);
+  }
+  constexpr std::size_t kBlock = 79;
+  constexpr int kFade = 1440;  // 30 ms at 48 kHz
+  rpdspx86::XorShift32 noise(0x1cf7b5u);
+  std::array<float, kBlock> left{}, right{}, outL{}, outR{};
+  std::array<float, 3> weights{1.0f, 0.0f, 0.0f}, start = weights;
+  int fade = kFade;
+  std::size_t target = 0;
+  std::array<double, 3> energy{};
+  double fdnDifference = 0.0;
+  for (int b = 0; b < 600; ++b) {
+    const std::size_t next = b < 100 ? 0u : b < 103 ? 1u : b < 300 ? 2u : 1u;
+    if (next != target) {
+      start = weights;
+      fade = 0;
+      target = next;
+      scalar.setVoicing(kVoices[target]);
+    }
+    // A GUI may send the same choice every block. It must not restart the fade.
+    block.setVoicing(kVoices[target]);
+    for (std::size_t i = 0; i < kBlock; ++i) {
+      left[i] = b < 80 ? 0.1f * noise.nextBipolar() : 0.0f;
+      right[i] = -left[i];
+    }
+    block.process(left.data(), right.data(), outL.data(), outR.data(), kBlock);
+    for (std::size_t i = 0; i < kBlock; ++i) {
+      const auto selected = scalar.process(left[i], right[i]);
+      equivalent(outL[i], selected[0]);
+      equivalent(outR[i], selected[1]);
+      if (fade < kFade) ++fade;
+      std::array<float, 2> expected{};
+      std::array<std::array<float, 2>, 3> voices{};
+      for (std::size_t v = 0; v < refs.size(); ++v) {
+        const float end = v == target ? 1.0f : 0.0f;
+        weights[v] = fade == kFade ? end : rpdspx86::lerp(start[v], end, static_cast<float>(fade) / kFade);
+        voices[v] = refs[v].process(left[i], right[i]);
+        energy[v] += voices[v][0] * voices[v][0] + voices[v][1] * voices[v][1];
+        expected[0] += weights[v] * voices[v][0];
+        expected[1] += weights[v] * voices[v][1];
+      }
+      const double delta = voices[1][0] - voices[2][0];
+      fdnDifference += delta * delta;
+      // Reference mixes after the width transform; implementation mixes before it.
+      check(std::fabs(expected[0] - selected[0]) < 1.0e-6f &&
+            std::fabs(expected[1] - selected[1]) < 1.0e-6f, "switch crossfades uninterrupted, already-running tails");
+    }
+  }
+  for (double e : energy) check(e > 0.01 && e < 1000.0, "all voicings render bounded anti-phase wet audio");
+  check(fdnDifference > 0.01, "8-line and 12-line voicings differ");
+}
+
+void decayBands(Voicing voice) {
+  FloatReverb reverb;
+  reverb.setVoicing(voice);
+  reverb.setMix(1.0f);
+  reverb.setDecaySeconds(4.0f);
+  reverb.setDecayCrossovers(400.0f, 1700.0f);
+  reverb.setDampingHz(21000.0f);
+  reverb.setLowCutHz(10.0f);
+  reverb.setModDepth(0.0f);
+  reverb.prepare(48000.0f);
+  reverb.setDecayRatios(-1.0f, 2.0f);
+  check(reverb.lowDecayRatio() == 0.1f && reverb.highDecayRatio() == 1.0f, "decay ratios clamp independently");
+  const auto measure = [&reverb](double hz, float bass, float treble) {
+    reverb.setLowDecayRatio(bass);
+    reverb.setHighDecayRatio(treble);
+    reverb.reset();
+    double energy = 0.0;
+    constexpr int burst = 48000;
+    for (int i = 0; i < 3 * burst; ++i) {
+      const double window = i < burst ? 0.5 - 0.5 * std::cos(2.0 * rpdspx86::kPi * i / burst) : 0.0;
+      const float x = static_cast<float>(0.5 * window * std::sin(2.0 * rpdspx86::kPi * hz * i / burst));
+      const auto wet = reverb.process(x, 0.0f);
+      if (i >= 2 * burst) energy += wet[0] * wet[0] + wet[1] * wet[1];
+    }
+    return energy;
+  };
+  const double bass = measure(100.0, 1.0f, 1.0f), treble = measure(7000.0, 1.0f, 1.0f);
+  const double bassWithBassCut = measure(100.0, 0.2f, 1.0f), bassWithTrebleCut = measure(100.0, 1.0f, 0.2f);
+  const double trebleWithBassCut = measure(7000.0, 0.2f, 1.0f), trebleWithTrebleCut = measure(7000.0, 1.0f, 0.2f);
+  if (!(bass > 1.0e-6 && treble > 1.0e-8 && bassWithBassCut < 0.25 * bass &&
+        trebleWithTrebleCut < 0.25 * treble && bassWithTrebleCut > 0.5 * bass && trebleWithBassCut > 0.5 * treble)) {
+    std::fprintf(stderr, "decay bands voice %d: bass %.6g (bass cut %.6g, treble cut %.6g), "
+                         "treble %.6g (bass cut %.6g, treble cut %.6g)\n",
+                 static_cast<int>(voice), bass, bassWithBassCut, bassWithTrebleCut,
+                 treble, trebleWithBassCut, trebleWithTrebleCut);
+    check(false, "bass and treble trims shorten their own band without cutting the other");
   }
 }
 } // namespace
@@ -268,8 +390,15 @@ int main(int argc, char** argv) {
   tail<DarkReverbStorage::Float>();
   stereoAndTiming();
   wetBandwidth();
-  freezeTail(0.5f, 0.5f);
-  freezeTail(1.0f, 5.0f);
+  checkMatrix<8>();
+  checkMatrix<12>();
+  switchVoicings<DarkReverbStorage::Half>();
+  switchVoicings<DarkReverbStorage::Float>();
+  freezeTail(Voicing::Character, 0.5f, 0.5f);
+  for (const auto voicing : kVoices) {
+    freezeTail(voicing, 1.0f, 5.0f);
+    decayBands(voicing);
+  }
   std::printf("PASS dark reverb; deterministic output hash %016llx\n", static_cast<unsigned long long>(hash));
   std::printf("object bytes: Half=%zu Float=%zu\n", sizeof(rpdspx86::DarkReverb<16384, DarkReverbStorage::Half>),
               sizeof(rpdspx86::DarkReverb<16384, DarkReverbStorage::Float>));

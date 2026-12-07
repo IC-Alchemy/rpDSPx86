@@ -132,7 +132,12 @@ c++ -std=c++17 -O2 -fstack-usage -Isrc tests/dark_reverb_benchmark.cpp -o build/
 scalar/block calls, all controls including repeated targets, reset/reprepare
 and an eight-second tail smoke check. Signal checks cover opposite-channel
 arrival timing up to 192 kHz, anti-phase input, wet bandwidth with damping
-opened up, and freeze retention and input rejection. Normal IEEE builds
+opened up, and freeze retention and input rejection. The FDN checks cover
+orthogonal matrices, wet output from anti-phase input, and distinct 8-line
+and 12-line responses. The voicing switch test checks a 30 ms crossfade,
+including a new selection mid-fade and repeated GUI target updates. A
+bass/treble burst test checks that each RT60 trim shortens its own band in
+all three voicings. Normal IEEE builds
 require bit-identical scalar/block output. Fast-math builds permit a small
 tolerance because reassociation can differ between loops. The finite-output
 check uses exponent bits so `-ffinite-math-only` cannot optimize it away.

@@ -54,13 +54,34 @@ input diffusion paths. The damping control shapes the dark tail without a
 fixed half-band cutoff. On x64, tank storage defaults to IEEE binary32;
 `DarkReverbStorage::Half` selects binary16 storage, not the old half-rate sound.
 
-Call `prepare(sampleRate)` off the audio thread: it allocates the delay buffer
-and clears the tail. Both `process()` overloads render without allocating.
-The `Capacity` template argument still sets the room-size scale: the default
-ring takes about 0.64 seconds to cycle, and you no longer need to double
-`Capacity` at 96 kHz to keep the same timing. `kBufferBytes` reports delay
-storage at 48 kHz; higher rates require proportionally more memory. The
-prepared rate is limited to 1–384 kHz.
+Three voicings share the same stereo input diffusers and controls:
+
+- `DarkReverbVoicing::Character` (0, default): the original four-stage ring.
+- `DarkReverbVoicing::Fdn8` (1): an eight-line, fully mixed feedback network.
+- `DarkReverbVoicing::Fdn12` (2): a twelve-line network with more overlapping paths.
+
+Bind a GUI menu to `setVoicing()` and `voicing()`. The wet signal crossfades
+for 30 ms without interrupting the dry signal. All three tanks stay warm, so
+switching does not reset tails and also works while frozen.
+
+Bind bass and treble decay knobs to `setLowDecayRatio()` and
+`setHighDecayRatio()`; read their targets with `lowDecayRatio()` and
+`highDecayRatio()`. `setDecayRatios(low, high)` sets both at once. The range is
+`0.1..1.0`: `1.0` leaves that band unchanged, while `0.5` targets half the base
+RT60 before other damping. Use `setDecaySeconds()` for the base RT60. The
+shelf defaults are 250 Hz and 4000 Hz; `setDecayCrossovers(lowHz, highHz)`
+accepts 40–500 Hz and 1000–12000 Hz, subject to the prepared rate. Damping
+remains a separate control. Freeze fades out the shelf losses as well as the
+input and normal feedback losses.
+
+Send GUI changes to the audio owner and apply them at block boundaries;
+setters do not allocate but are not synchronized across threads. Call
+`prepare(sampleRate)` off the audio thread: it allocates all three tanks and
+clears their tails. Both `process()` overloads render without allocating.
+`Capacity` sets room size, not RT60. At the default capacity, the Character
+ring cycles in about 0.64 seconds. Timing stays consistent across sample rates.
+`kBufferBytes` reports combined delay storage at 48 kHz. Higher rates require
+proportionally more memory. The prepared rate is limited to 1–384 kHz.
 
 Delay buffers store IEEE binary32 samples with a 24-bit significand and a
 floating exponent. Use `LongDelay`, `LongTapeDelay`, `LongBbdDelay`, or

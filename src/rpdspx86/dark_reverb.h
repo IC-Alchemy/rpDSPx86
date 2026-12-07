@@ -3,7 +3,8 @@
 // Full-rate stereo reverb. Each input passes through a low cut and four
 // allpass diffusers before entering opposite sides of a four-stage ring.
 // Each stage has a modulated allpass, a fixed allpass, a damping filter and
-// a delay. Stereo taps read the ring; decay gains set its low-frequency T60.
+// a delay. Stereo taps read the ring; decay gains set its base T60. The
+// diffusers also feed two switchable feedback delay networks.
 //
 // Capacity is a room-size scale inherited from the 24 kHz tank. The default
 // ring still has a mean transit time of about 0.64 s, independent of host
@@ -12,6 +13,7 @@
 
 #include "algorithm.h"
 #include "config.h"
+#include "dark_reverb_fdn.h"
 #include "realtime.h"
 
 #include <algorithm>
@@ -44,6 +46,9 @@
 #endif
 
 namespace rpdspx86 {
+
+// Stable values for preset serialization and GUI menus.
+enum class DarkReverbVoicing { Character = 0, Fdn8 = 1, Fdn12 = 2 };
 
 enum class DarkReverbStorage {
   Half,   // IEEE binary16, 2 bytes per sample
@@ -141,8 +146,6 @@ enum Line : int {
   kNumLines
 };
 
-inline constexpr float kReferenceRate = 24000.0f;
-inline constexpr float kMaxModSamples = 32.0f;  // +/-1.33 ms at the reference rate
 
 // Reference lengths at Capacity = 16384. The right input uses its own
 // diffuser lengths so even dual-mono material excites a stereo field.
@@ -188,15 +191,39 @@ class DarkReverb {
 
   using Sample = typename std::conditional<Storage == DarkReverbStorage::Half, std::uint16_t, float>::type;
 
+  static RPDSPX86_DARK_REVERB_INLINE float load(Sample value) {
+    if constexpr (Storage == DarkReverbStorage::Half) {
+      return dark_reverb_detail::halfToFloat(value);
+    } else {
+      return value;
+    }
+  }
+
+  static RPDSPX86_DARK_REVERB_INLINE Sample store(float value) {
+    if constexpr (Storage == DarkReverbStorage::Half) {
+      return dark_reverb_detail::floatToHalf(value);
+    } else {
+      return value;
+    }
+  }
+
+  using Fdn8 = dark_reverb_detail::FeedbackDelayNetwork<8, Sample, load, store>;
+  using Fdn12 = dark_reverb_detail::FeedbackDelayNetwork<12, Sample, load, store>;
+
  public:
-  // Delay storage at 48 kHz. Actual storage scales with the prepared rate.
-  static constexpr std::size_t kBufferBytes =
-      dark_reverb_detail::makeLayout(Capacity, 48000.0f).end * sizeof(Sample);
+  // Combined delay storage for all three voicings at 48 kHz.
+  static constexpr std::size_t kBufferBytes = sizeof(Sample) *
+      (dark_reverb_detail::makeLayout(Capacity, 48000.0f).end +
+       Fdn8::storageSamples(Capacity, 48000.0f) + Fdn12::storageSamples(Capacity, 48000.0f));
 
   void prepare(float sampleRate) {
     const float rate = clamp(safeSampleRate(sampleRate), 1000.0f, 384000.0f);
     const auto layout = dark_reverb_detail::makeLayout(Capacity, rate);
+    // If an allocation fails, bypass rather than render a partial layout.
+    prepared_ = false;
     buffer_.resize(layout.end);
+    fdn8_.prepare(Capacity, rate);
+    fdn12_.prepare(Capacity, rate);
     layout_ = layout;
     sampleRate_ = rate;
     using namespace dark_reverb_detail;
@@ -206,10 +233,15 @@ class DarkReverb {
     updateDamping();
     updateLowCut();
     updateModulation();
+    updateDecayCrossovers();
+    bands_.amountSmoothing = onePoleCoefficient(1.0f / (kTwoPi * 0.01f));
     coeffs_.dcTrap = onePoleCoefficient(1.0f);
     coeffs_.dcTrapGain = 1.0f - 0.5f * coeffs_.dcTrap;
     freezeFadeFrames_ = static_cast<std::uint32_t>(0.02f * sampleRate_);
     freezeFadeScale_ = 1.0f / static_cast<float>(freezeFadeFrames_);
+    voiceFadeFrames_ = static_cast<std::uint32_t>(0.03f * sampleRate_);
+    voiceFadeScale_ = 1.0f / static_cast<float>(voiceFadeFrames_);
+    prepared_ = true;
     reset();
   }
 
@@ -217,19 +249,62 @@ class DarkReverb {
     std::fill(buffer_.begin(), buffer_.end(), Sample{});
     state_ = State{};
     state_.freezeFrame = frozen_ ? freezeFadeFrames_ : 0;
+    for (std::size_t i = 0; i < ringShelves_.size(); ++i) ringShelves_[i] = {ringTrims_[i]};
+    fdn8_.reset();
+    fdn12_.reset();
+    voiceWeights_ = {};
+    voiceWeights_[voiceIndex()] = 1.0f;
+    voiceFadeFrame_ = voiceFadeFrames_;
   }
 
-  // Low-frequency T60 in seconds, 0.1..1000. Higher frequencies also lose
-  // energy in the per-stage lowpass, so they die sooner (see setDampingHz).
+  // Change the target voicing with a 30 ms wet-only crossfade. Call from the
+  // audio owner; a GUI thread should hand off its choice to that thread.
+  void setVoicing(DarkReverbVoicing voicing) {
+    if (voicing != DarkReverbVoicing::Character && voicing != DarkReverbVoicing::Fdn8 &&
+        voicing != DarkReverbVoicing::Fdn12) return;
+    if (voicing == voicing_) return;
+    voicing_ = voicing;
+    voiceFadeStart_ = voiceWeights_;
+    voiceFadeFrame_ = 0;
+  }
+
+  DarkReverbVoicing voicing() const { return voicing_; }
+
+  // Base RT60 in seconds, 0.1..1000, before frequency-dependent losses.
   void setDecaySeconds(float seconds) {
-    decaySeconds_ = clamp(seconds, 0.1f, 1000.0f);
+    seconds = clamp(seconds, 0.1f, 1000.0f);
+    if (seconds == decaySeconds_) return;
+    decaySeconds_ = seconds;
     updateDecay();
   }
 
-  // Cutoff of the one-pole lowpass in each of the four stages, 100 Hz up to
-  // 0.45 * tankRate. Every trip around the ring (~0.64 s by default) passes
-  // four of them, so content at this frequency loses ~12 dB per trip and
-  // content an octave below loses ~4 dB. Lower is darker.
+  // Ratios relative to base RT60, 0.1..1 per band. 1 adds no loss; 0.5
+  // targets half the base time in that band before other damping losses.
+  void setDecayRatios(float low, float high) {
+    low = clamp(low, 0.1f, 1.0f);
+    high = clamp(high, 0.1f, 1.0f);
+    if (low == lowDecayRatio_ && high == highDecayRatio_) return;
+    lowDecayRatio_ = low;
+    highDecayRatio_ = high;
+    updateDecay();
+  }
+
+  void setLowDecayRatio(float ratio) { setDecayRatios(ratio, highDecayRatio_); }
+  void setHighDecayRatio(float ratio) { setDecayRatios(lowDecayRatio_, ratio); }
+  float lowDecayRatio() const { return lowDecayRatio_; }
+  float highDecayRatio() const { return highDecayRatio_; }
+
+  // Shelf transitions: low 40..500 Hz (default 250), high 1000..12000 Hz
+  // (default 4000). Effective frequencies are limited by the prepared rate.
+  void setDecayCrossovers(float lowHz, float highHz) {
+    lowDecayHz_ = clamp(lowHz, 40.0f, 500.0f);
+    highDecayHz_ = clamp(highHz, 1000.0f, 12000.0f);
+    updateDecayCrossovers();
+  }
+
+  // Cutoff of the feedback damping filter, 100 Hz up to 0.45 * sampleRate.
+  // The ring passes four low-passes per trip; the FDNs blend in damping on
+  // each line instead. Lower is darker in all modes.
   void setDampingHz(float hz) {
     dampingHz_ = hz;
     updateDamping();
@@ -282,14 +357,14 @@ class DarkReverb {
   bool frozen() const { return frozen_; }
 
   RPDSPX86_HOT_FUNCTION std::array<float, 2> process(float left, float right) {
-    if (buffer_.empty()) return {left, right};
+    if (!prepared_ || buffer_.empty()) return {left, right};
     return processFrame(left, right);
   }
 
   // Corresponding input/output buffers may alias for in-place processing.
   RPDSPX86_HOT_FUNCTION void process(const float* inLeft, const float* inRight, float* outLeft,
                                     float* outRight, std::size_t frames) {
-    const bool prepared = !buffer_.empty();
+    const bool prepared = prepared_ && !buffer_.empty();
     for (std::size_t i = 0; i < frames; ++i) {
       const float left = inLeft[i];
       const float right = inRight[i];
@@ -329,22 +404,6 @@ class DarkReverb {
     float mid = 0.5f * kOutputGain, side = 0.5f * kOutputGain;
   };
 
-  static RPDSPX86_DARK_REVERB_INLINE float load(Sample value) {
-    if constexpr (Storage == DarkReverbStorage::Half) {
-      return dark_reverb_detail::halfToFloat(value);
-    } else {
-      return value;
-    }
-  }
-
-  static RPDSPX86_DARK_REVERB_INLINE Sample store(float value) {
-    if constexpr (Storage == DarkReverbStorage::Half) {
-      return dark_reverb_detail::floatToHalf(value);
-    } else {
-      return value;
-    }
-  }
-
   RPDSPX86_DARK_REVERB_INLINE std::uint32_t wrap(std::uint32_t index) const {
     return index < layout_.end ? index : index - layout_.end;
   }
@@ -380,18 +439,10 @@ class DarkReverb {
   template <int L>
   RPDSPX86_DARK_REVERB_INLINE float modulatedAllpass(std::uint32_t pointer, float x, float offset,
                                                   float g, float& interp) {
-    // Integer tap `whole` plus a fraction d in [0.5, 1.5); keeping d away
-    // from 0 keeps the interpolator pole (at -a, |a| <= 1/3) well damped.
-    // Split the offset before adding the base length to keep sub-sample
-    // precision even for large rooms at high rates.
-    const float age = offset - 0.5f;
-    const auto whole = static_cast<std::int32_t>(std::floor(age));
-    const float d = age - static_cast<float>(whole) + 0.5f;
-    const float a = (1.0f - d) / (1.0f + d);
-    const auto delay = static_cast<std::uint32_t>(static_cast<std::int32_t>(layout_.length[L]) + whole);
-    const float nearTap = tap<L>(pointer, delay);
-    const float farTap = tap<L>(pointer, delay + 1u);
-    const float delayed = a * (nearTap - interp) + farTap;
+    const auto delay = dark_reverb_detail::fractionalTap(layout_.length[L], offset);
+    const float nearTap = tap<L>(pointer, delay.age);
+    const float farTap = tap<L>(pointer, delay.age + 1u);
+    const float delayed = delay.coefficient * (nearTap - interp) + farTap;
     interp = zapDenormal(delayed);
     const float v = x + g * delayed;
     put<L>(pointer, v);
@@ -408,18 +459,22 @@ class DarkReverb {
     return zapDenormal(coefficient == 1.0f ? input : lerp(memory, input, coefficient));
   }
 
-  RPDSPX86_DARK_REVERB_INLINE void tankStage(State& s, const Coeffs& c, float leftIn, float rightIn,
-                                             float& wetLeft, float& wetRight) {
+  RPDSPX86_DARK_REVERB_INLINE float advanceFreeze() {
+    auto& frame = state_.freezeFrame;
+    if (frozen_ && frame < freezeFadeFrames_) ++frame;
+    if (!frozen_ && frame > 0) --frame;
+    return frame == freezeFadeFrames_ ? 1.0f : frame * freezeFadeScale_;
+  }
+
+  RPDSPX86_DARK_REVERB_INLINE std::array<float, 2> tankStage(State& s, const Coeffs& c, float leftIn,
+                                                          float rightIn, float freeze, float& xL, float& xR) {
     using namespace dark_reverb_detail;
     const std::uint32_t p = s.pointer;
-    if (frozen_ && s.freezeFrame < freezeFadeFrames_) ++s.freezeFrame;
-    if (!frozen_ && s.freezeFrame > 0) --s.freezeFrame;
-    const float freeze = s.freezeFrame == freezeFadeFrames_ ? 1.0f : s.freezeFrame * freezeFadeScale_;
     const float gate = 1.0f - freeze;
     const float damping = lerp(c.damping, 1.0f, freeze);
 
-    float xL = highPass(leftIn, s.lowCutLeft, c.lowCut);
-    float xR = highPass(rightIn, s.lowCutRight, c.lowCut);
+    xL = highPass(leftIn, s.lowCutLeft, c.lowCut);
+    xR = highPass(rightIn, s.lowCutRight, c.lowCut);
     xL = allpass<kInL0>(p, xL, c.inDiffusionA);
     xL = allpass<kInL1>(p, xL, c.inDiffusionA);
     xL = allpass<kInL2>(p, xL, c.inDiffusionB);
@@ -450,44 +505,78 @@ class DarkReverb {
     v = modulatedAllpass<kModAp0>(p, v, c.modDepth * static_cast<float>(s.lfoASin), c.loopDiffusionA, s.interp0);
     v = allpass<kAp0>(p, v, -c.loopDiffusionB);
     s.damp0 = damp(v, s.damp0, damping);
-    put<kDel0>(p, s.damp0);
+    const float out0 = ringShelves_[0].process(s.damp0, bands_, ringTrims_[0], gate);
+    put<kDel0>(p, out0);
 
     // Stage 1.
     v = lerp(c.gain1, 1.0f, freeze) * tapEnd<kDel0>(p);
     v = modulatedAllpass<kModAp1>(p, v, c.modDepth * static_cast<float>(s.lfoBSin), c.loopDiffusionA, s.interp1);
     v = allpass<kAp1>(p, v, -c.loopDiffusionB);
     s.damp1 = damp(v, s.damp1, damping);
-    put<kDel1>(p, s.damp1);
+    put<kDel1>(p, ringShelves_[1].process(s.damp1, bands_, ringTrims_[1], gate));
 
     // Stage 2.
     v = lerp(c.gain2, 1.0f, freeze) * tapEnd<kDel1>(p) + gate * xR;
     v = modulatedAllpass<kModAp2>(p, v, c.modDepth * static_cast<float>(s.lfoACos), c.loopDiffusionA, s.interp2);
     v = allpass<kAp2>(p, v, -c.loopDiffusionB);
     s.damp2 = damp(v, s.damp2, damping);
-    put<kDel2>(p, s.damp2);
+    const float out2 = ringShelves_[2].process(s.damp2, bands_, ringTrims_[2], gate);
+    put<kDel2>(p, out2);
 
     // Stage 3.
     v = lerp(c.gain3, 1.0f, freeze) * tapEnd<kDel2>(p);
     v = modulatedAllpass<kModAp3>(p, v, c.modDepth * static_cast<float>(s.lfoBCos), c.loopDiffusionA, s.interp3);
     v = allpass<kAp3>(p, v, -c.loopDiffusionB);
     s.damp3 = damp(v, s.damp3, damping);
-    put<kDel3>(p, s.damp3);
+    put<kDel3>(p, ringShelves_[3].process(s.damp3, bands_, ringTrims_[3], gate));
 
     // Stereo taps: each side hears its own injection stage directly plus two
     // taps from other stages.
-    const float left = s.damp0 + tap<kDel2>(p, taps_[0]) - tap<kDel1>(p, taps_[1]);
-    const float right = s.damp2 + tap<kDel0>(p, taps_[2]) - tap<kDel3>(p, taps_[3]);
-    const float mid = (left + right) * c.mid;
-    const float side = (left - right) * c.side;
-    wetLeft = mid + side;
-    wetRight = mid - side;
+    const float left = out0 + tap<kDel2>(p, taps_[0]) - tap<kDel1>(p, taps_[1]);
+    const float right = out2 + tap<kDel0>(p, taps_[2]) - tap<kDel3>(p, taps_[3]);
     s.pointer = p == 0 ? layout_.end - 1u : p - 1u;
+    return {left, right};
+  }
+
+  std::size_t voiceIndex() const { return static_cast<std::size_t>(voicing_); }
+
+  RPDSPX86_DARK_REVERB_INLINE std::array<float, 2> crossfade(
+      const std::array<std::array<float, 2>, 3>& wet) {
+    const auto target = voiceIndex();
+    if (voiceFadeFrame_ == voiceFadeFrames_) return wet[target];
+    if (++voiceFadeFrame_ == voiceFadeFrames_) {
+      voiceWeights_ = {};
+      voiceWeights_[target] = 1.0f;
+      return wet[target];
+    }
+    const float t = voiceFadeFrame_ * voiceFadeScale_;
+    std::array<float, 2> out{};
+    for (std::size_t i = 0; i < wet.size(); ++i) {
+      const float w = lerp(voiceFadeStart_[i], i == target ? 1.0f : 0.0f, t);
+      voiceWeights_[i] = w;
+      out[0] += w * wet[i][0];
+      out[1] += w * wet[i][1];
+    }
+    return out;
   }
 
   RPDSPX86_DARK_REVERB_INLINE std::array<float, 2> processFrame(float left, float right) {
-    float wetLeft;
-    float wetRight;
-    tankStage(state_, coeffs_, left, right, wetLeft, wetRight);
+    const float freeze = advanceFreeze();
+    float xL, xR;
+    const auto character = tankStage(state_, coeffs_, left, right, freeze, xL, xR);
+    const float aSin = static_cast<float>(state_.lfoASin), aCos = static_cast<float>(state_.lfoACos);
+    const float bSin = static_cast<float>(state_.lfoBSin), bCos = static_cast<float>(state_.lfoBCos);
+    const std::array<float, 4> lfoA{aSin, aCos, -aSin, -aCos};
+    const std::array<float, 4> lfoB{bSin, bCos, -bSin, -bCos};
+    const auto renderFdn = [&](auto& fdn) {
+      return fdn.process(xL, xR, lfoA, lfoB, dark_reverb_detail::kFdnModScale * coeffs_.modDepth, coeffs_.damping,
+                         coeffs_.dcTrap, coeffs_.dcTrapGain, bands_, 1.0f - freeze);
+    };
+    // Keep inactive tanks warm, so a switch can blend tails even during freeze.
+    const auto wet = crossfade({character, renderFdn(fdn8_), renderFdn(fdn12_)});
+    const float mid = (wet[0] + wet[1]) * coeffs_.mid;
+    const float side = (wet[0] - wet[1]) * coeffs_.side;
+    const float wetLeft = mid + side, wetRight = mid - side;
     if (mix_ == 0.0f) return {left, right};
     if (mix_ == 1.0f) return {wetLeft, wetRight};
     return {lerp(left, wetLeft, mix_), lerp(right, wetRight, mix_)};
@@ -505,13 +594,25 @@ class DarkReverb {
       const float samples = static_cast<float>(layout_.length[kModAp0 + stage] +
                                                layout_.length[kAp0 + stage] +
                                                layout_.length[kDel0 + stage]);
-      // 60 dB = ln(1000) nepers of amplitude.
+      ringTrims_[stage] = bandTrim(samples / sampleRate_, decaySeconds_, lowDecayRatio_, highDecayRatio_);
+      // Keep the Character gain calculation unchanged for existing patches.
       return std::exp(-6.90775528f * samples / (sampleRate_ * decaySeconds_));
     };
     coeffs_.gain0 = gainFor(0);
     coeffs_.gain1 = gainFor(1);
     coeffs_.gain2 = gainFor(2);
     coeffs_.gain3 = gainFor(3);
+    fdn8_.setDecay(decaySeconds_, lowDecayRatio_, highDecayRatio_);
+    fdn12_.setDecay(decaySeconds_, lowDecayRatio_, highDecayRatio_);
+  }
+
+  void updateDecayCrossovers() {
+    const auto pole = [this](float hz, float maxFraction) {
+      const float g = std::tan(kPi * std::min(hz / sampleRate_, maxFraction));
+      return g / (1.0f + g);
+    };
+    bands_.lowPole = pole(lowDecayHz_, 0.2f);
+    bands_.highPole = pole(highDecayHz_, 0.45f);
   }
 
   void updateDamping() {
@@ -541,6 +642,8 @@ class DarkReverb {
   float sampleRate_ = kDefaultSampleRate;
 
   float decaySeconds_ = 20.0f;
+  float lowDecayRatio_ = 1.0f, highDecayRatio_ = 1.0f;
+  float lowDecayHz_ = 250.0f, highDecayHz_ = 4000.0f;
   float dampingHz_ = 3000.0f;
   float lowCutHz_ = 40.0f;
   float modDepth_ = 0.5f;
@@ -548,6 +651,11 @@ class DarkReverb {
   float width_ = 1.0f;
   float mix_ = 0.35f;
   bool frozen_ = false;
+  bool prepared_ = false;
+  DarkReverbVoicing voicing_ = DarkReverbVoicing::Character;
+  std::array<float, 3> voiceWeights_{1.0f, 0.0f, 0.0f}, voiceFadeStart_{};
+  std::uint32_t voiceFadeFrames_ = 1, voiceFadeFrame_ = 1;
+  float voiceFadeScale_ = 1.0f;
 
   std::uint32_t freezeFadeFrames_ = 1;
   float freezeFadeScale_ = 1.0f;
@@ -556,6 +664,11 @@ class DarkReverb {
   dark_reverb_detail::Layout layout_{};
   std::array<std::uint32_t, 4> taps_{};
   std::vector<Sample> buffer_;
+  dark_reverb_detail::DecayBands bands_{};
+  std::array<dark_reverb_detail::BandTrim, 4> ringTrims_{};
+  std::array<dark_reverb_detail::DecayShelf, 4> ringShelves_{};
+  Fdn8 fdn8_;
+  Fdn12 fdn12_;
 };
 
 }  // namespace rpdspx86

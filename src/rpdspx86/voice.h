@@ -31,6 +31,10 @@ struct VoiceEnvelopeSettings {
   float decaySeconds = 0.08f;
   float sustain = 0.5f;
   float releaseSeconds = 0.08f;
+  // ADSR slope convention: [-1, 1], with zero retaining the linear ramp.
+  float attackSlope = 0.0f;
+  float decaySlope = 0.0f;
+  float releaseSlope = 0.0f;
 };
 
 struct VoiceFilterSettings {
@@ -86,9 +90,7 @@ class TriggeredSynthVoice {
     preset_.filter.cutoffHz = clampCutoff(preset_.filter.cutoffHz, sampleRate_);
     preset_.filter.resonance = clamp(preset_.filter.resonance, 0.0f, 0.98f);
     preset_.filter.velocityToCutoff = clamp(preset_.filter.velocityToCutoff, 0.0f, 4.0f);
-    preset_.ampEnvelope.sustain = clamp01(preset_.ampEnvelope.sustain);
-    ampEnvelope_.set(preset_.ampEnvelope.attackSeconds, preset_.ampEnvelope.decaySeconds,
-                     preset_.ampEnvelope.sustain, preset_.ampEnvelope.releaseSeconds);
+    applyAmpEnvelope();
     filter_.setCutoffResonance(preset_.filter.cutoffHz, preset_.filter.resonance);
     updateOscillatorFrequencies();
   }
@@ -113,9 +115,7 @@ class TriggeredSynthVoice {
 
   void setAmpEnvelope(const VoiceEnvelopeSettings& settings) {
     preset_.ampEnvelope = settings;
-    preset_.ampEnvelope.sustain = clamp01(preset_.ampEnvelope.sustain);
-    ampEnvelope_.set(preset_.ampEnvelope.attackSeconds, preset_.ampEnvelope.decaySeconds,
-                     preset_.ampEnvelope.sustain, preset_.ampEnvelope.releaseSeconds);
+    applyAmpEnvelope();
   }
 
   void noteOn(int midiNote, float velocity = 1.0f, int channel = 0) {
@@ -204,6 +204,16 @@ class TriggeredSynthVoice {
   [[nodiscard]] float baseFrequencyHz() const { return baseFrequencyHz_; }
 
  private:
+  void applyAmpEnvelope() {
+    auto& settings = preset_.ampEnvelope;
+    settings.sustain = clamp01(settings.sustain);
+    ampEnvelope_.set(settings.attackSeconds, settings.decaySeconds,
+                     settings.sustain, settings.releaseSeconds);
+    ampEnvelope_.setAttackSlope(settings.attackSlope);
+    ampEnvelope_.setDecaySlope(settings.decaySlope);
+    ampEnvelope_.setReleaseSlope(settings.releaseSlope);
+  }
+
   void updateOscillatorFrequencies() {
     for (size_t i = 0; i < preset_.oscillatorCount; ++i) {
       const auto& settings = preset_.oscillators[i];

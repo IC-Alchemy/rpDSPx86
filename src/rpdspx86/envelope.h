@@ -1,44 +1,52 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace rpdspx86 {
 
 class ADSR {
 public:
-  // Integer sample counters make envelope timing deterministic across host and firmware builds.
   enum class Stage { kIdle, kAttack, kDecay, kSustain, kRelease };
 
+  // Keep times in seconds across sample-rate changes, even if set before prepare().
   void prepare(float sampleRate) {
-    sampleRate_ = sampleRate > 1.0f ? sampleRate : kDefaultSampleRate;
+    sampleRate_ = std::isfinite(sampleRate) && sampleRate > 1.0f
+                      ? sampleRate : kDefaultSampleRate;
+    setAttack(attack_.seconds);
+    setDecay(decay_.seconds);
+    setRelease(release_.seconds);
   }
 
   void reset() {
     value_ = 0.0f;
-    releaseStart_ = 0.0f;
-    releaseProgress_ = 0;
-    stage_ = Stage::kIdle;
+    begin(Stage::kIdle);
   }
 
-  // Each stage also caches 1/length: process() then multiplies the progress
-  // counter instead of dividing by the length every sample (a float divide is
-  // ~14 cycles on Cortex-M33 against 1 for the multiply). Differs from the
-  // division by at most 1 ulp; stage ends are still pinned exactly by the
-  // integer counter compare.
+  // Durations round to whole samples, with a one-sample minimum. Editing
+  // an active duration preserves its normalized progress to within a sample.
   void setAttack(float seconds) {
-    attackSamples_ = secondsToSamples(seconds);
-    attackStep_ = 1.0f / static_cast<float>(attackSamples_);
+    setDuration(attack_, Stage::kAttack, seconds);
+  }
+  void setDecay(float seconds) {
+    setDuration(decay_, Stage::kDecay, seconds);
+  }
+  void setSustain(float level) {
+    if (!std::isnan(level)) {
+      sustain_ = std::clamp(level, 0.0f, 1.0f);
+    }
+  }
+  void setRelease(float seconds) {
+    setDuration(release_, Stage::kRelease, seconds);
   }
 
-  void setDecay(float seconds) {
-    decaySamples_ = secondsToSamples(seconds);
-    decayStep_ = 1.0f / static_cast<float>(decaySamples_);
-  }
-  void setSustain(float level) { sustain_ = clamp01(level); }
-  void setRelease(float seconds) {
-    releaseSamples_ = secondsToSamples(seconds);
-    releaseStep_ = 1.0f / static_cast<float>(releaseSamples_);
-  }
+  // Slopes are clamped to [-1, 1]: 0 is linear, positive moves faster at
+  // the start, and negative moves faster at the end. Slopes change shape,
+  // not duration. Slope and sustain edits can affect the next sample.
+  void setAttackSlope(float slope) { attack_.setSlope(slope); }
+  void setDecaySlope(float slope) { decay_.setSlope(slope); }
+  void setReleaseSlope(float slope) { release_.setSlope(slope); }
 
   void set(float attackSeconds, float decaySeconds, float sustain,
            float releaseSeconds) {
@@ -48,59 +56,44 @@ public:
     setRelease(releaseSeconds);
   }
 
-  void noteOn() {
-    // Restart attack from the current state machine position; reset() is explicit when silence is desired.
-    stage_ = Stage::kAttack;
-    attackProgress_ = 0;
-    decayProgress_ = 0;
-  }
+  // Explicit retriggers start a full attack from the current level. Call
+  // reset() first if the new attack should start from silence.
+  void noteOn() { begin(Stage::kAttack); }
 
   void noteOff() {
-    if (stage_ != Stage::kIdle) {
-      // Capture the current value so release is click-free even when noteOff lands mid-attack.
-      stage_ = Stage::kRelease;
-      releaseStart_ = value_;
-      releaseProgress_ = 0;
+    if (gateIsHigh()) {
+      begin(Stage::kRelease);
     }
+  }
+
+  // A held gate does not retrigger. Use noteOn() for event-style retriggers.
+  float process(bool gate) {
+    if (gate && !gateIsHigh()) {
+      noteOn();
+    } else if (!gate) {
+      noteOff();
+    }
+    return process();
   }
 
   float process() {
     switch (stage_) {
     case Stage::kIdle:
-      value_ = 0.0f;
       break;
     case Stage::kAttack:
-      ++attackProgress_;
-      value_ = static_cast<float>(attackProgress_) * attackStep_;
-      if (attackProgress_ >= attackSamples_) {
-        value_ = 1.0f;
-        stage_ = Stage::kDecay;
-        decayProgress_ = 0;
-      }
+      advance(attack_, 1.0f, Stage::kDecay);
       break;
     case Stage::kDecay:
-      ++decayProgress_;
-      value_ = lerp(1.0f, sustain_,
-                    static_cast<float>(decayProgress_) * decayStep_);
-      if (decayProgress_ >= decaySamples_) {
-        value_ = sustain_;
-        stage_ = Stage::kSustain;
-      }
+      advance(decay_, sustain_, Stage::kSustain);
       break;
     case Stage::kSustain:
       value_ = sustain_;
       break;
     case Stage::kRelease:
-      ++releaseProgress_;
-      value_ = lerp(releaseStart_, 0.0f,
-                    static_cast<float>(releaseProgress_) * releaseStep_);
-      if (releaseProgress_ >= releaseSamples_) {
-        value_ = 0.0f;
-        stage_ = Stage::kIdle;
-      }
+      advance(release_, 0.0f, Stage::kIdle);
       break;
     }
-    return clamp01(value_);
+    return value_;
   }
 
   [[nodiscard]] bool isActive() const { return stage_ != Stage::kIdle; }
@@ -110,33 +103,72 @@ public:
 private:
   static constexpr float kDefaultSampleRate = 48000.0f;
 
-  static float clamp01(float value) {
-    return std::clamp(value, 0.0f, 1.0f);
+  static int secondsToSamples(float seconds, float sampleRate) {
+    if (!std::isfinite(seconds) || seconds <= 0.0f) {
+      return 1;
+    }
+    constexpr double maxSamples = (std::numeric_limits<int>::max)();
+    const double samples = static_cast<double>(seconds) * sampleRate;
+    // Keep the original float time-to-sample rounding at common half-sample
+    // boundaries (e.g. 5 ms at 44.1 kHz), but saturate before conversion.
+    const float phaseLength = static_cast<float>(std::min(samples, maxSamples));
+    return static_cast<int>(std::clamp(static_cast<double>(std::round(phaseLength)),
+                                       1.0, maxSamples));
   }
 
-  static float lerp(float start, float end, float amount) {
-    return start + (end - start) * amount;
+  struct Ramp {
+    float seconds;
+    int samples = secondsToSamples(seconds, kDefaultSampleRate);
+    double exponent = 0.0;
+    double scale = 1.0;
+
+    void setSlope(float slope) {
+      exponent = std::isfinite(slope) ? -5.0 * std::clamp(slope, -1.0f, 1.0f) : 0.0;
+      // Normalize the exponential to reach 1 at phase 1; expm1 keeps
+      // shallow curves accurate near the linear setting.
+      scale = exponent == 0.0 ? 1.0 : 1.0 / std::expm1(exponent);
+    }
+  };
+
+  void setDuration(Ramp& ramp, Stage stage, float seconds) {
+    const int samples = secondsToSamples(seconds, sampleRate_);
+    if (stage_ == stage && samples != ramp.samples) {
+      const double scaled = static_cast<double>(progress_) * samples / ramp.samples;
+      progress_ = std::min(samples - 1, static_cast<int>(std::round(scaled)));
+    }
+    ramp.seconds = seconds;
+    ramp.samples = samples;
   }
 
-  int secondsToSamples(float seconds) const {
-    // A zero-length stage still advances over one sample instead of dividing by zero.
-    return std::max(1, static_cast<int>(seconds * sampleRate_ + 0.5f));
+  bool gateIsHigh() const { return stage_ != Stage::kIdle && stage_ != Stage::kRelease; }
+
+  void begin(Stage stage) {
+    stage_ = stage;
+    start_ = value_;
+    progress_ = 0;
+  }
+
+  void advance(const Ramp& ramp, float target, Stage next) {
+    if (++progress_ >= ramp.samples) {
+      value_ = target;
+      begin(next);
+      return;
+    }
+    double phase = static_cast<double>(progress_) / ramp.samples;
+    if (ramp.exponent != 0.0) {
+      phase = std::expm1(ramp.exponent * phase) * ramp.scale;
+    }
+    value_ = static_cast<float>(start_ + (static_cast<double>(target) - start_) * phase);
   }
 
   float sampleRate_ = kDefaultSampleRate;
   float sustain_ = 0.5f;
   float value_ = 0.0f;
-  float releaseStart_ = 0.0f;
-  int attackSamples_ = 480;
-  int decaySamples_ = 4800;
-  int releaseSamples_ = 9600;
-  // Reciprocals of the stage lengths above; kept in sync by the setters.
-  float attackStep_ = 1.0f / 480.0f;
-  float decayStep_ = 1.0f / 4800.0f;
-  float releaseStep_ = 1.0f / 9600.0f;
-  int attackProgress_ = 0;
-  int decayProgress_ = 0;
-  int releaseProgress_ = 0;
+  float start_ = 0.0f;
+  Ramp attack_{0.01f};
+  Ramp decay_{0.1f};
+  Ramp release_{0.2f};
+  int progress_ = 0;
   Stage stage_ = Stage::kIdle;
 };
 
