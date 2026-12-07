@@ -1,43 +1,43 @@
 // Host-only program. The Arduino build compiles every .cpp below the sketch's
-// src/, which includes a checked-out src/rpdsp/tests, so the file is empty there.
+// src/, which includes a checked-out src/rpdspx86/tests, so the file is empty there.
 #ifndef ARDUINO
 
 // Time block rendering and modulation-depth updates on the host CPU.
-#include <rpdsp/dark_reverb.h>
+#include <rpdspx86/dark_reverb.h>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <memory>
 
 #if defined(_MSC_VER)
-#define RPDSP_BENCHMARK_NOINLINE __declspec(noinline)
+#define RPDSPX86_BENCHMARK_NOINLINE __declspec(noinline)
 #elif defined(__GNUC__)
-#define RPDSP_BENCHMARK_NOINLINE __attribute__((noinline))
+#define RPDSPX86_BENCHMARK_NOINLINE __attribute__((noinline))
 #else
-#define RPDSP_BENCHMARK_NOINLINE
+#define RPDSPX86_BENCHMARK_NOINLINE
 #endif
 
 using Clock = std::chrono::steady_clock;
 volatile float sink = 0.0f;
 
 template <class Reverb>
-RPDSP_BENCHMARK_NOINLINE void setDepth(Reverb& reverb, float depth) {
+RPDSPX86_BENCHMARK_NOINLINE void setDepth(Reverb& reverb, float depth) {
   reverb.setModDepth(depth);
 }
 
 template <class Reverb>
-RPDSP_BENCHMARK_NOINLINE void render(Reverb& reverb, const float* left, const float* right,
+RPDSPX86_BENCHMARK_NOINLINE void render(Reverb& reverb, const float* left, const float* right,
                                      float* outLeft, float* outRight) {
   reverb.process(left, right, outLeft, outRight, 256);
 }
 
-template <rpdsp::DarkReverbStorage Storage>
+template <rpdspx86::DarkReverbStorage Storage>
 void benchmark(const char* label) {
-  using Reverb = rpdsp::DarkReverb<16384, Storage>;
+  using Reverb = rpdspx86::DarkReverb<16384, Storage>;
   auto reverb = std::make_unique<Reverb>();
   reverb->prepare(48000.0f);
   std::array<float, 256> left{}, right{}, outLeft{}, outRight{};
-  rpdsp::XorShift32 noise;
+  rpdspx86::XorShift32 noise;
   for (unsigned i = 0; i < 256; ++i) {
     left[i] = noise.nextBipolar() * 0.1f;
     right[i] = noise.nextBipolar() * 0.1f;
@@ -63,10 +63,10 @@ void benchmark(const char* label) {
 }
 
 int main() {
-  benchmark<rpdsp::DarkReverbStorage::Half>("Half");
-  benchmark<rpdsp::DarkReverbStorage::Float>("Float");
+  benchmark<rpdspx86::DarkReverbStorage::Half>("Half");
+  benchmark<rpdspx86::DarkReverbStorage::Float>("Float");
 }
 
-#undef RPDSP_BENCHMARK_NOINLINE
+#undef RPDSPX86_BENCHMARK_NOINLINE
 
 #endif  // !ARDUINO

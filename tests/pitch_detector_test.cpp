@@ -3,7 +3,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
-#include <rpdsp.h>
+#include <rpdspx86.h>
 
 #include <cmath>
 #include <cstdio>
@@ -21,7 +21,7 @@ void check(bool condition, const char* message) {
 template <std::size_t WindowSize, std::size_t MaxTau>
 void checkPitchAcrossRingWraps(float frequency) {
   constexpr float sampleRate = 48000.0f;
-  rpdsp::YinPitchDetector<WindowSize, MaxTau> detector;
+  rpdspx86::YinPitchDetector<WindowSize, MaxTau> detector;
   detector.prepare(sampleRate);
   detector.setFreqRange(100.0f, 12000.0f);
   // An interval coprime to each window size exercises every ring offset.
@@ -30,8 +30,8 @@ void checkPitchAcrossRingWraps(float frequency) {
 
   float phase = 0.0f;
   for (std::size_t i = 0; i < WindowSize * (interval + 1); ++i) {
-    detector.process(rpdsp::sinNormalizedPhase(phase));
-    phase = rpdsp::wrap01(phase + frequency / sampleRate);
+    detector.process(rpdspx86::sinNormalizedPhase(phase));
+    phase = rpdspx86::wrap01(phase + frequency / sampleRate);
     if (i + 1 >= WindowSize && (i + 1) % interval == 0) {
       check(detector.hasPitch(), "periodic signal produces a pitch at every ring offset");
       check(std::fabs(detector.frequencyHz() - frequency) < 0.001f * frequency,

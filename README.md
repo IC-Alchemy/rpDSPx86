@@ -3,7 +3,7 @@
 Header-only, real-time C++17 audio DSP for Windows x64, based on
 [rpDSP](https://github.com/IC-Alchemy/rpdsp). Processing uses native floating
 point and has no third-party dependencies or audio-thread allocations. The
-`rpdsp` namespace and header paths are shared with upstream.
+`rpdspx86` namespace and header paths distinguish this fork from upstream.
 
 ## Windows build
 
@@ -11,27 +11,28 @@ Open a Visual Studio Developer PowerShell configured for x64 with Clang and
 Ninja on `PATH`. These commands target the Ryzen 9 6900HX (Zen 3).
 
 ```powershell
-cmake -S . -B build-ryzen -G Ninja -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release -DRPDSP_CPU=znver3 -DRPDSP_BUILD_BENCHMARKS=ON
+cmake -S . -B build-ryzen -G Ninja -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release -DRPDSPX86_CPU=znver3 -DRPDSPX86_BUILD_BENCHMARKS=ON
 cmake --build build-ryzen
 ctest --test-dir build-ryzen --output-on-failure
 .\build-ryzen\dark_reverb_benchmark.exe
 ```
 
-`RPDSP_CPU` defaults to `portable`. Use `avx2` for an AVX2 build with MSVC.
+`RPDSPX86_CPU` defaults to `portable`. Use `avx2` for an AVX2 build with MSVC.
 With Clang or GCC, `znver1` through `znver5` select the corresponding Zen
 generation, subject to compiler support. Tuned binaries require a CPU that
 supports the selected instruction set. The profiles leave the compiler's
 floating-point model unchanged.
 
 Add the checkout with CMake's `add_subdirectory()` and link
-`rpdsp::rpdsp` to inherit the include path, C++17 requirement, and selected
+`rpdspx86::rpdspx86` to inherit the include path, C++17 requirement, and selected
 CPU flags. For direct header use, add `src/` to your include path. Define
 `NOMINMAX` before including `windows.h` in the same translation unit.
 
 ## Alembic
 
-Point the existing `ALEMBIC_RPDSP_DIR` cache entry at the rpDSPx86 checkout
-and build Alembic as usual.
+Point the existing `ALEMBIC_RPDSP_DIR` cache entry at the rpDSPx86 checkout.
+Alembic must also update its `rpdsp` includes, namespace references, and any
+configuration macros to use the `rpdspx86` / `RPDSPX86` names before building.
 
 ```powershell
 cmake -S C:/path/to/Alembic -B build-alembic -G "Visual Studio 17 2022" -A x64 "-DALEMBIC_RPDSP_DIR=C:/path/to/rpDSPx86"
@@ -40,9 +41,9 @@ ctest --test-dir build-alembic -C Release --output-on-failure
 ```
 
 This uses Alembic's existing compile flags. Apply the CPU profile in
-Alembic's own build settings to tune its executable. Its existing
-`DarkReverb<65536, DarkReverbStorage::Float>`, `Delay<Capacity>`, and
-`TapeDelay<Capacity>` calls work through the include-path override. The app's
+Alembic's own build settings to tune its executable. After updating the names,
+its `DarkReverb<65536, DarkReverbStorage::Float>`, `Delay<Capacity>`, and
+`TapeDelay<Capacity>` calls can use this fork. The app's
 free-time delay limit is 2 seconds. Showing longer times in Alembic requires
 changing its parameter ranges and delay capacities.
 
@@ -60,12 +61,12 @@ per channel and supports up to 16,777,216 samples per buffer. The 30-second
 delay below takes about 11 MiB per channel at 96 kHz.
 
 ```cpp
-#include <rpdsp/effects.h>
+#include <rpdspx86/effects.h>
 
-rpdsp::LongDelay makeDelay() {
+rpdspx86::LongDelay makeDelay() {
   constexpr float sampleRate = 96000.0f;
-  constexpr auto capacity = rpdsp::delayCapacityForSeconds(30.0, sampleRate);
-  rpdsp::LongDelay delay(capacity);
+  constexpr auto capacity = rpdspx86::delayCapacityForSeconds(30.0, sampleRate);
+  rpdspx86::LongDelay delay(capacity);
   delay.prepare(sampleRate);
   delay.setDelayMilliseconds(30000.0);
   return delay;
@@ -83,11 +84,11 @@ long buffers.
 ## Quick start
 
 ```cpp
-#include <rpdsp/oscillator.h>
-#include <rpdsp/filter.h>
+#include <rpdspx86/oscillator.h>
+#include <rpdspx86/filter.h>
 
-rpdsp::BSplineSawOsc osc;
-rpdsp::StateVariableFilter filter;
+rpdspx86::BSplineSawOsc osc;
+rpdspx86::StateVariableFilter filter;
 
 void setup() {
   osc.prepare(48000.0f);
@@ -117,7 +118,7 @@ Host checks and benchmark details live in [tests/README.md](tests/README.md).
 ## Conventions & gotchas
 
 * **Aliasing:** `SawOsc`, `SquareOsc`, and `TriangleOscillator` are naive. Use `BSpline*` or `HardSyncSaw` for band-limited output.
-* **Defaults:** `RPDSP_BLOCK_SIZE` (`config.h`) must be `16`, `32`, or `64`. Default sample rate is `48000.0f`.
+* **Defaults:** `RPDSPX86_BLOCK_SIZE` (`config.h`) must be `16`, `32`, or `64`. Default sample rate is `48000.0f`.
 * **API exceptions:** Sample-rate-independent classes skip `prepare()`. A few use different method names (`LinearSmoother::next()`, `KarplusStrongVoice::pluck()`, `ParameterTrack::init()`, slider `scan()`). `StateVariableFilter` returns a struct, stereo reverbs return `std::array<float, 2>`, `Compressor::processStereo` modifies in place, and `hardware_interpolator.h` uses `int16_t`/`int32_t`. `SineOscillator` has no `setAmp()`, and `ADSR` is self-contained (doesn't pull in `config.h`).
 
 ## Free-function recipes (`DSPFunctions.h`)
@@ -125,9 +126,9 @@ Host checks and benchmark details live in [tests/README.md](tests/README.md).
 No classes or `prepare()`—just pass a zero-init `float*` state array and `inc = freq / fs` (plus a `uint32_t*` RNG seed for random helpers). Timing-sensitive recipes default to 48 kHz; for other rates, precompute coefficients at setup/control rate:
 
 ```cpp
-const auto comp = rpdsp::make_comp_feedback_coefficients(96000.0f);
+const auto comp = rpdspx86::make_comp_feedback_coefficients(96000.0f);
 float state[2]{};
-float y = rpdsp::comp_feedback(input, 0.3f, 0.5f, comp, state);
+float y = rpdspx86::comp_feedback(input, 0.3f, 0.5f, comp, state);
 ```
 
 Check the comments in `DSPFunctions.h` for exact state sizes and control bounds.

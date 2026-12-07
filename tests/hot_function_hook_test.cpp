@@ -1,6 +1,6 @@
 // Host-only program (see dark_reverb_test.cpp for the Arduino-build guard).
 //
-// RPDSP_HOT_FUNCTION must reach both DarkReverb::process() overloads for every
+// RPDSPX86_HOT_FUNCTION must reach both DarkReverb::process() overloads for every
 // storage type, so a firmware can place them in RAM. This test defines the hook as
 // a 4 KiB alignment and checks that all six functions (two overloads, three
 // instantiations) really start on a 4 KiB boundary, which is how an attribute that
@@ -13,8 +13,8 @@
 #ifndef ARDUINO
 #if defined(__GNUC__)
 
-#define RPDSP_HOT_FUNCTION __attribute__((noinline, aligned(4096)))
-#include <rpdsp/dark_reverb.h>
+#define RPDSPX86_HOT_FUNCTION __attribute__((noinline, aligned(4096)))
+#include <rpdspx86/dark_reverb.h>
 
 #include <array>
 #include <cmath>
@@ -55,8 +55,8 @@ void checkWiringAndBehavior(const char* name) {
   const std::uintptr_t scalar = addressOf<Scalar>(&Reverb::process);
   std::printf("%s: block %% 4096 = %lu, per-sample %% 4096 = %lu\n", name,
               static_cast<unsigned long>(block % 4096), static_cast<unsigned long>(scalar % 4096));
-  check(block % 4096 == 0, "block process() carries RPDSP_HOT_FUNCTION");
-  check(scalar % 4096 == 0, "per-sample process() carries RPDSP_HOT_FUNCTION");
+  check(block % 4096 == 0, "block process() carries RPDSPX86_HOT_FUNCTION");
+  check(scalar % 4096 == 0, "per-sample process() carries RPDSPX86_HOT_FUNCTION");
 
   // The attribute must not change behavior: the block and per-sample paths still
   // agree (bit for bit in IEEE builds) and the output is finite and audible.
@@ -86,9 +86,9 @@ void checkWiringAndBehavior(const char* name) {
 }  // namespace
 
 int main() {
-  checkWiringAndBehavior<rpdsp::DarkReverb<4096, rpdsp::DarkReverbStorage::Half>>("Half 4096");
-  checkWiringAndBehavior<rpdsp::DarkReverb<16384, rpdsp::DarkReverbStorage::Half>>("Half 16384");
-  checkWiringAndBehavior<rpdsp::DarkReverb<16384, rpdsp::DarkReverbStorage::Float>>("Float 16384");
+  checkWiringAndBehavior<rpdspx86::DarkReverb<4096, rpdspx86::DarkReverbStorage::Half>>("Half 4096");
+  checkWiringAndBehavior<rpdspx86::DarkReverb<16384, rpdspx86::DarkReverbStorage::Half>>("Half 16384");
+  checkWiringAndBehavior<rpdspx86::DarkReverb<16384, rpdspx86::DarkReverbStorage::Float>>("Float 16384");
   std::puts("hot function hook: ok");
   return 0;
 }

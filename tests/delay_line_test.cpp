@@ -1,12 +1,12 @@
 // Host-only program. The Arduino build compiles every .cpp below the sketch's
-// src/, which includes a checked-out src/rpdsp/tests, so the file is empty there.
+// src/, which includes a checked-out src/rpdspx86/tests, so the file is empty there.
 #ifndef ARDUINO
 
-#include <rpdsp/delay_line.h>
-#include <rpdsp/bbd_delay.h>
-#include <rpdsp/effects.h>
-#include <rpdsp/interpolation.h>
-#include <rpdsp/tape_delay.h>
+#include <rpdspx86/delay_line.h>
+#include <rpdspx86/bbd_delay.h>
+#include <rpdspx86/effects.h>
+#include <rpdspx86/interpolation.h>
+#include <rpdspx86/tape_delay.h>
 
 #include <cmath>
 #include <cstdint>
@@ -47,7 +47,7 @@ void digest(float value) {
 }
 
 constexpr size_t kCapacity = 16;
-using Line = rpdsp::DelayLine<kCapacity>;
+using Line = rpdspx86::DelayLine<kCapacity>;
 
 // The four samples DelayLine::readCubic() interpolates, plus the fraction it
 // interpolates at. The ages are the documented tap selection: the delay is
@@ -133,7 +133,7 @@ Line makeWrapLine() {
 void checkHelperMatchesCaller(const Line& line, float delaySamples) {
   const Taps taps = tapsFor(line, delaySamples);
   const float viaHelper =
-      rpdsp::cubicLagrangeInterpolate(taps.frac, taps.ym1, taps.y0, taps.y1, taps.y2);
+      rpdspx86::cubicLagrangeInterpolate(taps.frac, taps.ym1, taps.y0, taps.y1, taps.y2);
   const float viaCaller = line.readCubic(delaySamples);
 #ifdef __FAST_MATH__
   check(std::fabs(viaHelper - viaCaller) <= 1e-6f * (1.0f + std::fabs(viaCaller)),
@@ -249,14 +249,14 @@ void readerCoverage() {
 void longDelayCoverage() {
   constexpr size_t kDelaySamples = 1440000;
   constexpr float kImpulse = 0x1.000002p-1f;
-  static_assert(rpdsp::delayCapacityForSeconds(30.0, 48000.0) == 1440002);
-  static_assert(rpdsp::delayCapacityForSeconds(30.0, 96000.0) == 2880002);
-  static_assert(rpdsp::delayCapacityForSeconds(30.0, 192000.0) == 5760002);
-  static_assert(rpdsp::delayCapacityForSeconds(0.3125, 8.0) == 5);
-  static_assert(rpdsp::delayCapacityForSeconds(400.0, 48000.0) == 0);
+  static_assert(rpdspx86::delayCapacityForSeconds(30.0, 48000.0) == 1440002);
+  static_assert(rpdspx86::delayCapacityForSeconds(30.0, 96000.0) == 2880002);
+  static_assert(rpdspx86::delayCapacityForSeconds(30.0, 192000.0) == 5760002);
+  static_assert(rpdspx86::delayCapacityForSeconds(0.3125, 8.0) == 5);
+  static_assert(rpdspx86::delayCapacityForSeconds(400.0, 48000.0) == 0);
 
-  const auto capacity = rpdsp::delayCapacityForSeconds(30.0, 48000.0);
-  rpdsp::LongDelay delay(capacity);
+  const auto capacity = rpdspx86::delayCapacityForSeconds(30.0, 48000.0);
+  rpdspx86::LongDelay delay(capacity);
   delay.prepare(48000.0f);
   delay.setDelayMilliseconds(30000.0);
   delay.setMix(1.0f);
@@ -268,7 +268,7 @@ void longDelayCoverage() {
   delay.reset();
   check(bits(delay.process(0.0f)) == 0, "long delay reset clears the ring");
 
-  rpdsp::LongDelayLine line(capacity);
+  rpdspx86::LongDelayLine line(capacity);
   line.push(kImpulse);
   for (size_t i = 0; i < kDelaySamples; ++i) line.push(0.0f);
   check(bits(line.read(kDelaySamples)) == bits(kImpulse), "long delay line keeps binary32 precision");
@@ -280,7 +280,7 @@ void longDelayCoverage() {
 void longTapeCoverage() {
   constexpr int kDelaySamples = 1440000;
   constexpr float kImpulse = 0x1.000002p-1f;
-  rpdsp::LongTapeDelay delay(rpdsp::delayCapacityForSeconds(30.0, 48000.0));
+  rpdspx86::LongTapeDelay delay(rpdspx86::delayCapacityForSeconds(30.0, 48000.0));
   delay.prepare(48000.0f);
   delay.setDelayMilliseconds(30000.0f);
   check(bits(delay.process(kImpulse)) == 0, "long tape delay has no immediate output");
@@ -293,13 +293,13 @@ void longTapeCoverage() {
   std::vector<float> samples(capacity);
   samples[kDelaySamples - 1] = 1.0f;
   float state[4] = {0.0f, 0.0f, kDelaySamples, 0.0f};
-  const float value = rpdsp::delay_tape(0.0f, samples.data(), capacity,
+  const float value = rpdspx86::delay_tape(0.0f, samples.data(), capacity,
                                         1.03125f, 0.0f, 0.0f, state);
   check(bits(value) == bits(0.96875f), "tape keeps fractional taps at a large write index");
 
 #if !defined(__FAST_MATH__) && !defined(_M_FP_FAST)
   float invalidDelayState[4] = {0.0f, 0.0f, kDelaySamples, 0.0f};
-  const float invalidDelay = rpdsp::delay_tape(0.0f, samples.data(), capacity,
+  const float invalidDelay = rpdspx86::delay_tape(0.0f, samples.data(), capacity,
       std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, invalidDelayState);
   check(bits(invalidDelay) == bits(1.0f), "tape clamps a NaN delay to its one-sample minimum");
 #endif
@@ -310,13 +310,13 @@ void longBbdCoverage() {
   {
     std::vector<float> samples(kLongCapacity);
     samples[1048578] = 1.0f;
-    rpdsp::BbdDelayState state;
+    rpdspx86::BbdDelayState state;
     state.writePosition = 1048576.0;
-    const float value = rpdsp::delay_bbd_precise(0.0f, samples.data(), kLongCapacity, 0.05f, 0.0f, state);
+    const float value = rpdspx86::delay_bbd_precise(0.0f, samples.data(), kLongCapacity, 0.05f, 0.0f, state);
     check(std::fabs(value - 0.05f) < 1e-7f, "BBD advances its slow clock at a large write index");
   }
 
-  rpdsp::LongBbdDelay delay(kLongCapacity);
+  rpdspx86::LongBbdDelay delay(kLongCapacity);
   delay.prepare(48000.0f);
   delay.setClock(1.0f);
   constexpr float kImpulse = 0x1.000002p-1f;
@@ -331,7 +331,7 @@ void longBbdCoverage() {
   for (int i = 0; i < 40; ++i) peak = std::max(peak, delay.process(0.0f));
   check(std::fabs(peak - kImpulse * 0.8f) < 1e-7f, "long BBD clocks out the impulse");
 
-  rpdsp::LongBbdDelay shortDelay(8);
+  rpdspx86::LongBbdDelay shortDelay(8);
   shortDelay.prepare(48000.0f);
   shortDelay.process(kImpulse);
   for (int i = 1; i < 7; ++i) shortDelay.process(0.0f);
@@ -341,7 +341,7 @@ void longBbdCoverage() {
 // The helper is a partition of unity: constant samples stay constant.
 void partitionOfUnity() {
   for (float frac : {0.0f, 0.125f, 0.5f, 0.75f, 1.0f}) {
-    const float value = rpdsp::cubicLagrangeInterpolate(frac, 1.0f, 1.0f, 1.0f, 1.0f);
+    const float value = rpdspx86::cubicLagrangeInterpolate(frac, 1.0f, 1.0f, 1.0f, 1.0f);
     check(std::fabs(value - 1.0f) <= 1e-6f, "helper keeps constant samples constant");
   }
 }

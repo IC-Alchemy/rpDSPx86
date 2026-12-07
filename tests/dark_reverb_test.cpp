@@ -1,5 +1,5 @@
 // Host-only program. The Arduino build compiles every .cpp below the sketch's
-// src/, which includes a checked-out src/rpdsp/tests, so the file is empty there.
+// src/, which includes a checked-out src/rpdspx86/tests, so the file is empty there.
 #ifndef ARDUINO
 
 #if defined(_WIN32)
@@ -9,7 +9,7 @@
 #include <windows.h>
 #endif
 
-#include <rpdsp/dark_reverb.h>
+#include <rpdspx86/dark_reverb.h>
 
 #include <algorithm>
 #include <array>
@@ -71,9 +71,9 @@ void controls(Reverb& reverb, unsigned step) {
   reverb.setMix(static_cast<float>((step / 10) % 5) * 0.25f);
 }
 
-template <std::size_t Capacity, rpdsp::DarkReverbStorage Storage>
+template <std::size_t Capacity, rpdspx86::DarkReverbStorage Storage>
 void exercise(float sampleRate) {
-  using Reverb = rpdsp::DarkReverb<Capacity, Storage>;
+  using Reverb = rpdspx86::DarkReverb<Capacity, Storage>;
   auto scalar = std::make_unique<Reverb>();
   auto block = std::make_unique<Reverb>();
   auto inplace = std::make_unique<Reverb>();
@@ -84,7 +84,7 @@ void exercise(float sampleRate) {
   }
   constexpr std::size_t frames = 196613;
   std::vector<float> left(frames), right(frames), outL(frames), outR(frames);
-  rpdsp::XorShift32 noise(0x173b54u);
+  rpdspx86::XorShift32 noise(0x173b54u);
   for (std::size_t i = 0; i < frames; ++i) {
     left[i] = i == 0 ? 1.0f : (i < frames / 3 ? 0.15f * noise.nextBipolar() : 0.0f);
     right[i] = i < frames / 4 ? 0.15f * noise.nextBipolar() : 0.0f;
@@ -142,9 +142,9 @@ void exercise(float sampleRate) {
   }
 }
 
-template <rpdsp::DarkReverbStorage Storage>
+template <rpdspx86::DarkReverbStorage Storage>
 void tail() {
-  auto reverb = std::make_unique<rpdsp::DarkReverb<16384, Storage>>();
+  auto reverb = std::make_unique<rpdspx86::DarkReverb<16384, Storage>>();
   reverb->prepare(48000.0f);
   reverb->setMix(1.0f);
   reverb->setDecaySeconds(60.0f);
@@ -165,9 +165,9 @@ int main(int argc, char** argv) {
     trace = std::fopen(argv[1], "wb");
     check(trace != nullptr, "open trace");
   }
-  using rpdsp::DarkReverbStorage;
+  using rpdspx86::DarkReverbStorage;
 #if defined(__x86_64__) || defined(_M_X64)
-  check(rpdsp::DarkReverb<>::kBufferBytes == 16384 * sizeof(float), "x86-64 defaults to Float storage");
+  check(rpdspx86::DarkReverb<>::kBufferBytes == 16384 * sizeof(float), "x86-64 defaults to Float storage");
 #endif
   for (float rate : {8000.0f, 44100.0f, 48000.0f, 96000.0f}) {
     exercise<4096, DarkReverbStorage::Half>(rate);
@@ -180,8 +180,8 @@ int main(int argc, char** argv) {
   tail<DarkReverbStorage::Half>();
   tail<DarkReverbStorage::Float>();
   std::printf("PASS dark reverb; deterministic output hash %016llx\n", static_cast<unsigned long long>(hash));
-  std::printf("object bytes: Half=%zu Float=%zu\n", sizeof(rpdsp::DarkReverb<16384, DarkReverbStorage::Half>),
-              sizeof(rpdsp::DarkReverb<16384, DarkReverbStorage::Float>));
+  std::printf("object bytes: Half=%zu Float=%zu\n", sizeof(rpdspx86::DarkReverb<16384, DarkReverbStorage::Half>),
+              sizeof(rpdspx86::DarkReverb<16384, DarkReverbStorage::Float>));
   if (trace) check(std::fclose(trace) == 0, "close trace");
 }
 

@@ -28,7 +28,7 @@ storage modes.
 
 `delay_line_test.cpp` exercises long, full-precision buffers and checks
 `DelayLine::readCubic()` and the shared
-`rpdsp::cubicLagrangeInterpolate()` helper in `src/rpdsp/interpolation.h` with
+`rpdspx86::cubicLagrangeInterpolate()` helper in `src/rpdspx86/interpolation.h` with
 the standard library only. Run from the repository root:
 
 ```sh
@@ -95,7 +95,7 @@ makes this program fail.
 
 ## RAM placement hook
 
-`hot_function_hook_test.cpp` checks that `RPDSP_HOT_FUNCTION` (empty by default,
+`hot_function_hook_test.cpp` checks that `RPDSPX86_HOT_FUNCTION` (empty by default,
 see `config.h`) is applied to both `DarkReverb::process()` overloads for Half and
 Float storage. It defines the hook as a 4 KiB alignment and requires all six
 functions to start on such a boundary (by chance a function does so once in 4096),
@@ -135,13 +135,15 @@ permit a small tolerance because reassociation can differ between loops.
 The finite-output check uses exponent bits so `-ffinite-math-only` cannot
 optimize it away. This is not a T60, spectral or hours-long freeze certification.
 
-To compare an optimization with an older revision, compile **the same test
-source** against each revision's headers. Optionally pass a filename to write
+To compare an optimization with an older revision, compile equivalent test
+sources against each revision's headers. Revisions before the rename use
+`rpdsp` for the header paths and namespace, so the test source must be adapted
+when building against them. Optionally pass a filename to write
 the complete deterministic binary32 output trace:
 
 ```sh
-git worktree add --detach ../rpdsp-before 3a2d89a011133ddda4a25d8c47051bc7cdb7ca16
-c++ -std=c++17 -O2 -I../rpdsp-before/src tests/dark_reverb_test.cpp -o build/reverb_before
+git worktree add --detach ../rpdspx86-before 3a2d89a011133ddda4a25d8c47051bc7cdb7ca16
+c++ -std=c++17 -O2 -I../rpdspx86-before/src tests/dark_reverb_test.cpp -o build/reverb_before
 ./build/reverb_before build/before.f32
 ./build/dark_reverb_test build/after.f32
 cmp build/before.f32 build/after.f32

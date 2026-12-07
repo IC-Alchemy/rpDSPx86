@@ -1,9 +1,9 @@
 // Host-only program. The Arduino build compiles every .cpp below the sketch's
-// src/, which includes a checked-out src/rpdsp/tests, so the file is empty there.
+// src/, which includes a checked-out src/rpdspx86/tests, so the file is empty there.
 #ifndef ARDUINO
 
-#include <rpdsp/dynamics.h>
-#include <rpdsp/realtime.h>
+#include <rpdspx86/dynamics.h>
+#include <rpdspx86/realtime.h>
 
 #include <algorithm>
 #include <array>
@@ -65,7 +65,7 @@ constexpr std::array<Settings, 5> kSettings = {{
     {-10.0f, 1.0f, 6.0f, 15.0f, 150.0f, 0.0f},
 }};
 
-void configure(rpdsp::Compressor& comp, const Settings& s, float sampleRate) {
+void configure(rpdspx86::Compressor& comp, const Settings& s, float sampleRate) {
   comp.prepare(sampleRate);
   comp.setThresholdDb(s.thresholdDb);
   comp.setRatio(s.ratio);
@@ -83,7 +83,7 @@ struct Program {
   std::vector<float> left = std::vector<float>(kFrames);
   std::vector<float> right = std::vector<float>(kFrames);
   Program() {
-    rpdsp::XorShift32 noise(0x5eed1234u);
+    rpdspx86::XorShift32 noise(0x5eed1234u);
     struct Segment { float left, right; bool noisy; };
     constexpr Segment segments[] = {
         {0.0f, 0.0f, false}, {0.9f, 0.9f, false}, {0.9f, 0.05f, false}, {0.05f, 0.9f, false},
@@ -107,8 +107,8 @@ struct Program {
 void equalChannelsMatchMono(const Program& program) {
   for (const Settings& s : kSettings) {
     for (const float sampleRate : {48000.0f, 44100.0f, 96000.0f}) {
-      rpdsp::Compressor mono;
-      rpdsp::Compressor stereo;
+      rpdspx86::Compressor mono;
+      rpdspx86::Compressor stereo;
       configure(mono, s, sampleRate);
       configure(stereo, s, sampleRate);
       for (std::size_t i = 0; i < kFrames; ++i) {
@@ -129,11 +129,11 @@ void equalChannelsMatchMono(const Program& program) {
 // per frame with the louder channel. The linked API must match it exactly.
 void singleAdvancePerFrame(const Program& program) {
   for (const Settings& s : kSettings) {
-    rpdsp::Compressor linked;
+    rpdspx86::Compressor linked;
     configure(linked, s, 48000.0f);
-    rpdsp::EnvelopeFollower detector;
-    rpdsp::CompressorStaticCurve curve;
-    rpdsp::GainReductionSmoother smoother;
+    rpdspx86::EnvelopeFollower detector;
+    rpdspx86::CompressorStaticCurve curve;
+    rpdspx86::GainReductionSmoother smoother;
     detector.prepare(48000.0f);
     smoother.prepare(48000.0f);
     detector.setAttackRelease(s.attackMs, s.releaseMs);
@@ -147,8 +147,8 @@ void singleAdvancePerFrame(const Program& program) {
       const float l = program.left[i];
       const float r = program.right[i];
       const float level = detector.process(std::max(std::fabs(l), std::fabs(r)));
-      const float reduction = smoother.process(curve.gainReductionDb(rpdsp::gainToDb(level)));
-      const float gain = rpdsp::dbToGain(reduction + s.makeupDb);
+      const float reduction = smoother.process(curve.gainReductionDb(rpdspx86::gainToDb(level)));
+      const float gain = rpdspx86::dbToGain(reduction + s.makeupDb);
       float left = l;
       float right = r;
       linked.processStereo(left, right);
@@ -163,11 +163,11 @@ void singleAdvancePerFrame(const Program& program) {
 // must not change one bit.
 void monoMatchesPublicBlocks(const Program& program) {
   for (const Settings& s : kSettings) {
-    rpdsp::Compressor mono;
+    rpdspx86::Compressor mono;
     configure(mono, s, 48000.0f);
-    rpdsp::EnvelopeFollower detector;
-    rpdsp::CompressorStaticCurve curve;
-    rpdsp::GainReductionSmoother smoother;
+    rpdspx86::EnvelopeFollower detector;
+    rpdspx86::CompressorStaticCurve curve;
+    rpdspx86::GainReductionSmoother smoother;
     detector.prepare(48000.0f);
     smoother.prepare(48000.0f);
     detector.setAttackRelease(s.attackMs, s.releaseMs);
@@ -180,15 +180,15 @@ void monoMatchesPublicBlocks(const Program& program) {
     for (std::size_t i = 0; i < kFrames; ++i) {
       const float x = program.right[i];
       const float level = detector.process(x);
-      const float reduction = smoother.process(curve.gainReductionDb(rpdsp::gainToDb(level)));
-      equivalent(mono.process(x), x * rpdsp::dbToGain(reduction + s.makeupDb), "mono matches the public building blocks");
+      const float reduction = smoother.process(curve.gainReductionDb(rpdspx86::gainToDb(level)));
+      equivalent(mono.process(x), x * rpdspx86::dbToGain(reduction + s.makeupDb), "mono matches the public building blocks");
     }
   }
 }
 
 // 2. One gain for both channels: the level ratio between channels is kept.
 void sharedGainKeepsImage(const Program& program) {
-  rpdsp::Compressor comp;
+  rpdspx86::Compressor comp;
   configure(comp, kSettings[2], 48000.0f);
   std::size_t compared = 0;
   for (std::size_t i = 0; i < kFrames; ++i) {
@@ -212,12 +212,12 @@ void sharedGainKeepsImage(const Program& program) {
 // one mono instance twice per frame advances its timing twice.
 void linkedBeatsNaiveAlternatives() {
   constexpr std::size_t frames = 24000;
-  rpdsp::Compressor linked;
-  rpdsp::Compressor leftOnly;
-  rpdsp::Compressor rightOnly;
-  rpdsp::Compressor twice;
+  rpdspx86::Compressor linked;
+  rpdspx86::Compressor leftOnly;
+  rpdspx86::Compressor rightOnly;
+  rpdspx86::Compressor twice;
   const Settings& s = kSettings[0];
-  for (rpdsp::Compressor* comp : {&linked, &leftOnly, &rightOnly, &twice}) configure(*comp, s, 48000.0f);
+  for (rpdspx86::Compressor* comp : {&linked, &leftOnly, &rightOnly, &twice}) configure(*comp, s, 48000.0f);
   double linkedWorst = 0.0;
   double independentWorst = 0.0;
   double advanceGap = 0.0;
@@ -247,8 +247,8 @@ void linkedBeatsNaiveAlternatives() {
 
 // 4. The block form is a loop over frames: any partition gives one answer.
 void blocksMatchFrames(const Program& program) {
-  rpdsp::Compressor scalar;
-  rpdsp::Compressor block;
+  rpdspx86::Compressor scalar;
+  rpdspx86::Compressor block;
   configure(scalar, kSettings[1], 48000.0f);
   configure(block, kSettings[1], 48000.0f);
   std::vector<float> l = program.left;
@@ -273,8 +273,8 @@ void blocksMatchFrames(const Program& program) {
 
 // 5. The same pointer for both channels is one mono buffer, not gain twice.
 void aliasedBufferIsMono(const Program& program) {
-  rpdsp::Compressor mono;
-  rpdsp::Compressor aliased;
+  rpdspx86::Compressor mono;
+  rpdspx86::Compressor aliased;
   configure(mono, kSettings[0], 48000.0f);
   configure(aliased, kSettings[0], 48000.0f);
   std::vector<float> buffer = program.left;
@@ -285,7 +285,7 @@ void aliasedBufferIsMono(const Program& program) {
 // 6. Silence, reset, sample rates and hostile magnitudes.
 void edgeCases(const Program& program) {
   {
-    rpdsp::Compressor comp;
+    rpdspx86::Compressor comp;
     configure(comp, kSettings[0], 48000.0f);
     for (int i = 0; i < 4800; ++i) {
       float l = 0.0f;
@@ -295,7 +295,7 @@ void edgeCases(const Program& program) {
     }
   }
   {
-    rpdsp::Compressor comp;
+    rpdspx86::Compressor comp;
     configure(comp, kSettings[2], 48000.0f);
     std::vector<float> first(2 * kFrames / 4);
     for (std::size_t i = 0; i < first.size() / 2; ++i) {
@@ -314,7 +314,7 @@ void edgeCases(const Program& program) {
     }
   }
   for (const float sampleRate : {8000.0f, 22050.0f, 44100.0f, 96000.0f, 192000.0f}) {
-    rpdsp::Compressor comp;
+    rpdspx86::Compressor comp;
     configure(comp, kSettings[1], sampleRate);
     for (std::size_t i = 0; i < 4096; ++i) {
       float l = program.left[i * 3];
@@ -325,7 +325,7 @@ void edgeCases(const Program& program) {
   }
   {
     // Hostile magnitudes: denormals, tiny, unity and very large inputs.
-    rpdsp::Compressor comp;
+    rpdspx86::Compressor comp;
     configure(comp, kSettings[2], 48000.0f);
     constexpr float values[] = {1.0e-38f, -1.0e-30f, 1.0e-12f, 0.5f, -1.0f, 8.0f, 1.0e6f, -1.0e9f, 0.0f, 0.25f};
     for (int repeat = 0; repeat < 200; ++repeat) {
